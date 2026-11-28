@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { CARE_INSPECTOR_SERVICE, readPiIdentity, verifyPiKeyPossession } from '../bluetooth/piIdentity'
 import { apiPost } from '../api/client'
+import { isCareInspectorCandidate, visibleBleDevices } from '../bluetooth/localBleDevices'
 import '../styles/management.css'
 import '../styles/raspberry-pi.css'
 
@@ -8,6 +9,13 @@ export default function RaspberryPiPage() {
   const [devices, setDevices] = useState([])
   const [localDevices, setLocalDevices] = useState([])
   const [localScanError, setLocalScanError] = useState('')
+  const [localQuery, setLocalQuery] = useState('')
+  const [localFilter, setLocalFilter] = useState('all')
+  const [localSort, setLocalSort] = useState('signal')
+  const [lastLocalScan, setLastLocalScan] = useState(null)
+  const displayedLocalDevices = visibleBleDevices(localDevices, {
+    query: localQuery, filter: localFilter, sort: localSort,
+  })
   const [details, setDetails] = useState(null)
   const [scanning, setScanning] = useState(false)
   const [inspectingId, setInspectingId] = useState(null)
@@ -33,6 +41,7 @@ export default function RaspberryPiPage() {
       const result = await response.json()
       if (!Array.isArray(result.devices)) throw new Error('Invalid scanner response')
       setLocalDevices(result.devices)
+      setLastLocalScan(new Date().toLocaleTimeString())
       setNotice(`Local BLE scan completed: ${result.devices.length} advertising devices found. Discovery does not pair or verify devices.`)
     } catch (err) {
       setLocalScanError(err.message || 'Cannot reach local Bluetooth scanner.')
@@ -211,6 +220,32 @@ export default function RaspberryPiPage() {
           </div>
           <span className="pi-count">{localDevices.length} detected</span>
         </div>
+        <div className="pi-local-toolbar">
+          <label>
+            <span>Search by name or identifier</span>
+            <input type="search" value={localQuery} onChange={event => setLocalQuery(event.target.value)}
+              placeholder="Search nearby Bluetooth devices..." aria-label="Search local Bluetooth devices"/>
+          </label>
+          <label>
+            <span>Show</span>
+            <select value={localFilter} onChange={event => setLocalFilter(event.target.value)}
+              aria-label="Filter Bluetooth devices">
+              <option value="all">All advertising devices</option>
+              <option value="care-inspector">Care-Inspector service advertised</option>
+            </select>
+          </label>
+          <label>
+            <span>Sort by</span>
+            <select value={localSort} onChange={event => setLocalSort(event.target.value)}
+              aria-label="Sort Bluetooth devices">
+              <option value="signal">Strongest signal first</option>
+              <option value="name">Name A–Z</option>
+            </select>
+          </label>
+          <button type="button" className="pi-info-btn" onClick={scanLocalBluetooth}
+            disabled={scanning}>{scanning ? 'Scanning...' : 'Refresh scan'}</button>
+        </div>
+        {lastLocalScan && <p className="pi-local-lastscan">Last completed scan: {lastLocalScan}. Signal strength is approximate.</p>}
         {localDevices.length === 0 ? (
           <div className="pi-empty">
             <div className="pi-empty-symbol" aria-hidden="true">⌁</div>
@@ -218,16 +253,22 @@ export default function RaspberryPiPage() {
             <p>Start the optional Mac Bluetooth scanner, then press <strong>Search Nearby</strong>. Devices appear here without Chrome's picker.</p>
             <p className="pi-muted">Only advertising Bluetooth Low Energy devices can be detected. This is not secure Raspberry Pi enrollment.</p>
           </div>
+        ) : displayedLocalDevices.length === 0 ? (
+          <div className="pi-empty">
+            <h3>No matching devices</h3>
+            <p>Try clearing the search or selecting all advertising devices. A missing
+              service advertisement does not prove that a device is incompatible.</p>
+          </div>
         ) : (
           <div className="pi-device-list">
-            {localDevices.map(item => (
+            {displayedLocalDevices.map(item => (
               <div className="pi-device-row" key={item.id}>
                 <div className="pi-device-icon" aria-hidden="true">⌁</div>
                 <div className="pi-device-copy">
                   <strong>{item.name}</strong>
                   <span>Local BLE identifier: {item.id} · Signal: {item.rssi == null ? 'Unknown' : `${item.rssi} dBm`}</span>
                 </div>
-                <span className="pi-status">Detected · Unverified</span>
+                <span className="pi-status">{isCareInspectorCandidate(item) ? 'Care-Inspector service advertised · Unverified' : 'Detected · Unverified'}</span>
               </div>
             ))}
           </div>

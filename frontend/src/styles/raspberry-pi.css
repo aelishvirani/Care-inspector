@@ -19,3 +19,11 @@
 .pi-local-devices{margin-bottom:24px}
 .pi-local-footer{padding:16px 24px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;border-top:1px solid #e4eaee;font-size:12px;color:#687b87}
 .pi-local-footer .pi-info-btn{white-space:nowrap}
+
+/* Read-only local BLE discovery controls; pairing workflow stays separate. */
+.pi-local-toolbar{display:flex;align-items:end;gap:12px;flex-wrap:wrap;padding:16px 24px;background:#f8fafb;border-bottom:1px solid #e4eaee}
+.pi-local-toolbar label{display:flex;flex-direction:column;gap:6px;min-width:170px;flex:1;color:#526773;font-size:12px;font-weight:700}
+.pi-local-toolbar input,.pi-local-toolbar select{border:1px solid #bfcbd1;background:#fff;color:#243944;font:inherit;font-weight:400;font-size:13px;padding:10px;min-height:40px;width:100%;box-sizing:border-box}
+.pi-local-toolbar button{min-height:40px}
+.pi-local-lastscan{font-size:12px;color:#71828b;padding:8px 24px;margin:0}
+@media(max-width:600px){.pi-local-toolbar{flex-direction:column;align-items:stretch}.pi-local-toolbar label{width:100%}}

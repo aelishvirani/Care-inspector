@@ -1,4 +1,4 @@
-import { CARE_INSPECTOR_SERVICE } from './piIdentity'
+import { CARE_INSPECTOR_SERVICE } from './piIdentity.js'
 
 // BLE advertisement data is discovery evidence only, never authentication.
 export function isCareInspectorCandidate(device) {

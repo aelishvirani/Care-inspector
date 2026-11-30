@@ -27,3 +27,74 @@
 .pi-local-toolbar button{min-height:40px}
 .pi-local-lastscan{font-size:12px;color:#71828b;padding:8px 24px;margin:0}
 @media(max-width:600px){.pi-local-toolbar{flex-direction:column;align-items:stretch}.pi-local-toolbar label{width:100%}}
+
+
+/* Cloud pairing cards require more room than the compact BLE device rows. */
+.pi-cloud-device-row{
+  display:grid;
+  grid-template-columns:42px minmax(0,1fr) auto;
+  align-items:start;
+  gap:14px;
+}
+.pi-cloud-device-row .pi-device-copy{
+  min-width:0;
+  overflow-wrap:anywhere;
+}
+.pi-cloud-device-row .pi-status{
+  grid-column:3;
+  white-space:nowrap;
+}
+.pi-cloud-device-row .pi-actions{
+  grid-column:2 / -1;
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:12px;
+  min-width:0;
+}
+.pi-cloud-device-row .pi-actions form{
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:10px;
+  width:100%;
+  min-width:0;
+}
+.pi-cloud-device-row .pi-actions form label{
+  flex:1 1 100%;
+  color:#526773;
+  font-size:12px;
+  font-weight:700;
+}
+.pi-cloud-device-row .pi-actions form input{
+  flex:0 1 220px;
+  min-width:150px;
+  max-width:100%;
+  box-sizing:border-box;
+  padding:10px;
+  border:1px solid #bfcbd1;
+}
+.pi-cloud-device-row .pi-actions form .pi-muted{
+  flex:1 1 100%;
+  line-height:1.6;
+}
+.pi-cloud-device-row > .pi-connect-btn{
+  grid-column:3;
+  grid-row:3;
+  justify-self:end;
+}
+@media(max-width:700px){
+  .pi-cloud-device-row{grid-template-columns:42px minmax(0,1fr)}
+  .pi-cloud-device-row .pi-status{
+    grid-column:2;
+    justify-self:start;
+  }
+  .pi-cloud-device-row .pi-actions{
+    grid-column:1 / -1;
+  }
+  .pi-cloud-device-row > .pi-connect-btn{
+    grid-column:1 / -1;
+    grid-row:auto;
+    justify-self:start;
+  }
+}

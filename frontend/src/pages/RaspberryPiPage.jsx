@@ -10,6 +10,35 @@ export default function RaspberryPiPage() {
   const [pendingPis, setPendingPis] = useState([])
   const [pendingLoading, setPendingLoading] = useState(true)
   const [pendingError, setPendingError] = useState('')
+  const [pairingStartId, setPairingStartId] = useState(null)
+  const [cloudPairing, setCloudPairing] = useState({})
+  const [cloudPairingError, setCloudPairingError] = useState('')
+
+  async function startCloudKeyVerification(pi) {
+    if (pairingStartId !== null) return
+    setPairingStartId(pi.hardware_id)
+    setCloudPairingError('')
+    try {
+      const result = await apiPost(
+        `/secure/management/pi-pending/${encodeURIComponent(pi.hardware_id)}/start`, {}
+      )
+      if (result?.status !== 'awaiting_pi_key_proof' || !result?.pairing_id) {
+        throw new Error('Unexpected pairing response')
+      }
+      setCloudPairing(previous => ({
+        ...previous,
+        [pi.hardware_id]: {
+          pairingId: result.pairing_id,
+          deadline: Date.now() + result.expires_in_seconds * 1000,
+        },
+      }))
+    } catch (err) {
+      setCloudPairingError(err.message || 'Could not start key verification')
+    } finally {
+      setPairingStartId(null)
+    }
+  }
+
 
   useEffect(() => {
     let active = true
@@ -234,6 +263,7 @@ export default function RaspberryPiPage() {
           <span className="pi-count">{pendingPis.length} pending</span>
         </div>
         {pendingError && <p role="alert" className="pi-alert pi-alert-error">{pendingError}</p>}
+        {cloudPairingError && <p role="alert" className="pi-alert pi-alert-error">{cloudPairingError}</p>}
         {pendingLoading ? (
           <p className="pi-muted">Loading pending devices...</p>
         ) : pendingPis.length === 0 ? (
@@ -252,6 +282,18 @@ export default function RaspberryPiPage() {
                   <span>Hardware ID (self-reported): {pi.hardware_id}</span>
                 </div>
                 <span className="pi-status">Pending · Unverified</span>
+                <div className="pi-actions">
+                  <button className="pi-info-btn" type="button"
+                    disabled={pairingStartId !== null || (cloudPairing[pi.hardware_id]?.deadline > Date.now())}
+                    onClick={() => startCloudKeyVerification(pi)}>
+                    {pairingStartId === pi.hardware_id ? 'Starting...' : 'Start Key Verification'}
+                  </button>
+                  {cloudPairing[pi.hardware_id]?.deadline > Date.now() && (
+                    <span className="pi-muted" role="status">
+                      Pairing window opened (3 minutes). Run the pairing client on the physical Pi.
+                    </span>
+                  )}
+                </div>
                 <button className="pi-connect-btn" type="button" disabled
                   title="Requires separate physical verification and authorized enrollment">
                   Connect unavailable

@@ -35,6 +35,7 @@ from . import pi_registered_devices  # Registered Pi keys
 from . import pi_cloud_challenges  # One-time Pi cloud authentication
 from . import pi_heartbeat  # Authenticated Pi presence
 from . import pi_target_config  # Staged per-Pi printer settings
+from . import pi_pending_devices  # Untrusted pre-registration sightings
 from .group_access import allowed_device_ids
 from .models import (
     Alert,
@@ -1574,6 +1575,9 @@ app.include_router(collectors_router)
 
 from .pi_discovery import router as pi_discovery_router
 app.include_router(pi_discovery_router)
+
+from .pi_pending_api import router as pi_pending_router
+app.include_router(pi_pending_router)
 
 from .pi_pairing_api import router as pi_pairing_router
 app.include_router(pi_pairing_router)

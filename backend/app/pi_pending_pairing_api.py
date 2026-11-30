@@ -15,6 +15,8 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from .pi_pairing_crypto import verify_pi_proof
+from pydantic import BaseModel, Field
+from .pi_pairing_crypto import verify_pi_proof
 from sqlalchemy import func, select
 
 from .auth import get_current_user, require_technician
@@ -115,6 +117,55 @@ def get_pi_pending_challenge(hardware_id: str):
             "challenge_b64": attempt.challenge_b64,
             "expires_at": attempt.expires_at.isoformat(),
             "status": "awaiting_pi_key_proof",
+        }
+
+
+class PendingCloudProof(BaseModel):
+    pairing_id: str = Field(min_length=36, max_length=36)
+    signature_b64: str = Field(min_length=88, max_length=88)
+
+
+@device_router.post("/{hardware_id}/prove")
+def prove_pending_pi_key(hardware_id: str, request: PendingCloudProof):
+    """Single-use proof: key verified, but still NOT enrolled or physically confirmed."""
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        pair = db.get(PiPairingAttempt, request.pairing_id)
+        if pair is None or pair.hardware_id != hardware_id:
+            raise HTTPException(404, "Pairing challenge unavailable")
+        if pair.status != "pending_cloud":
+            raise HTTPException(409, "Pairing challenge already consumed")
+        expires = pair.expires_at
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        if expires <= now:
+            pair.status = "expired"
+            db.commit()
+            raise HTTPException(410, "Pairing challenge expired")
+        pending = db.get(PiPendingDevice, hardware_id)
+        if (pending is None or pending.public_key_b64 != pair.public_key_b64
+                or db.get(PiRegisteredDevice, hardware_id) is not None):
+            raise HTTPException(409, "Pi identity changed or already registered")
+
+        # Consume the challenge even on bad signatures; don't allow brute force.
+        pair.status = "proof_rejected"
+        try:
+            verified = verify_pi_proof(
+                pair.public_key_b64, pair.pairing_id,
+                hardware_id, pair.challenge_b64, request.signature_b64,
+            )
+        except ValueError:
+            verified = False
+        if verified:
+            pair.status = "cloud_key_verified"
+        db.commit()
+        if not verified:
+            raise HTTPException(403, "Invalid Raspberry Pi key proof")
+        return {
+            "pairing_id": pair.pairing_id,
+            "status": "cloud_key_verified",
+            "physical_confirmation_required": True,
+            "registered": False,
         }
 
 

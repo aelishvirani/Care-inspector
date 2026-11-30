@@ -389,7 +389,7 @@ export default function RaspberryPiPage() {
         ) : (
           <div className="pi-device-list">
             {pendingPis.map(pi => (
-              <div className="pi-device-row" key={pi.hardware_id}>
+              <div className="pi-device-row pi-cloud-device-row" key={pi.hardware_id}>
                 <div className="pi-device-icon" aria-hidden="true">⌁</div>
                 <div className="pi-device-copy">
                   <strong>{pi.hostname}</strong>

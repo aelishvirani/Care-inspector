@@ -15,6 +15,63 @@ export default function RaspberryPiPage() {
   const [cloudPairingError, setCloudPairingError] = useState('')
   const [cloudCodeInputs, setCloudCodeInputs] = useState({})
   const [cloudConfirmingId, setCloudConfirmingId] = useState(null)
+  const [cloudConnectingId, setCloudConnectingId] = useState(null)
+  const [cloudRegistration, setCloudRegistration] = useState({})
+
+  async function connectCloudPi(pi) {
+    const pairing = cloudPairing[pi.hardware_id]
+    if (!pairing?.confirmed || pairing.deadline <= Date.now() ||
+        pairingStartId !== null || cloudConnectingId !== null ||
+        cloudRegistration[pi.hardware_id]) return
+    setCloudConnectingId(pi.hardware_id)
+    setCloudPairingError('')
+    try {
+      const result = await apiPost('/secure/management/pi-connect', {
+        pairing_id: pairing.pairingId, authorize_device: true,
+      })
+      if (result?.hardware_id !== pi.hardware_id ||
+          result?.status !== 'registered_awaiting_cloud_auth') {
+        throw new Error('Unexpected cloud registration response')
+      }
+      setCloudRegistration(previous => ({ ...previous, [pi.hardware_id]: result }))
+      setPendingPis(previous => previous.filter(item => item.hardware_id !== pi.hardware_id))
+      setNotice('Raspberry Pi registered with explicit technician approval. Cloud check-in and printer assignment remain separate.')
+    } catch (err) {
+      setCloudPairingError(err.message || 'Cloud Pi registration failed')
+      await refreshCloudPairingStatus(pi.hardware_id)
+    } finally {
+      setCloudConnectingId(null)
+    }
+  }
+
+  async function refreshCloudPairingStatus(hardwareId) {
+    try {
+      const result = await apiGet(
+        `/secure/management/pi-pending/${encodeURIComponent(hardwareId)}/status`
+      )
+      if (result?.pairing_id && result?.expires_at) {
+        const deadline = Date.parse(result.expires_at)
+        if (!Number.isFinite(deadline)) return
+        setCloudPairing(previous => ({
+          ...previous,
+          [hardwareId]: {
+            pairingId: result.pairing_id,
+            deadline,
+            confirmed: result.connect_available === true,
+          },
+        }))
+      } else {
+        setCloudPairing(previous => {
+          const updated = { ...previous }
+          delete updated[hardwareId]
+          return updated
+        })
+      }
+    } catch (err) {
+      setCloudPairingError(err.message || 'Unable to refresh Pi verification status')
+    }
+  }
+
 
   async function confirmCloudPhysicalCode(pi) {
     const pairing = cloudPairing[pi.hardware_id]
@@ -40,6 +97,7 @@ export default function RaspberryPiPage() {
       setCloudCodeInputs(previous => ({ ...previous, [pi.hardware_id]: '' }))
     } catch (err) {
       setCloudPairingError(err.message || 'Physical verification failed')
+      await refreshCloudPairingStatus(pi.hardware_id)
     } finally {
       setCloudConfirmingId(null)
     }
@@ -67,6 +125,7 @@ export default function RaspberryPiPage() {
       }))
     } catch (err) {
       setCloudPairingError(err.message || 'Could not start key verification')
+      await refreshCloudPairingStatus(pi.hardware_id)
     } finally {
       setPairingStartId(null)
     }
@@ -85,6 +144,29 @@ export default function RaspberryPiPage() {
         if (active) {
           setPendingPis(result)
           setPendingError('')
+          for (const pi of result) {
+            try {
+              const pairing = await apiGet(
+                `/secure/management/pi-pending/${encodeURIComponent(pi.hardware_id)}/status`
+              )
+              if (!active) return
+              if (pairing?.pairing_id && pairing?.expires_at) {
+                const deadline = Date.parse(pairing.expires_at)
+                if (Number.isFinite(deadline)) {
+                  setCloudPairing(previous => ({
+                    ...previous,
+                    [pi.hardware_id]: {
+                      pairingId: pairing.pairing_id,
+                      deadline,
+                      confirmed: pairing.connect_available === true,
+                    },
+                  }))
+                }
+              }
+            } catch {
+              // Preserve the last known pairing state if status refresh fails.
+            }
+          }
         }
       } catch (err) {
         if (active) setPendingError(err.message || 'Unable to load cloud-discovered Pis')
@@ -362,9 +444,14 @@ export default function RaspberryPiPage() {
                     <span className="pi-muted">Verification window expired. Start a new verification.</span>
                   ) : null}
                 </div>
-                <button className="pi-connect-btn" type="button" disabled
-                  title="Requires separate physical verification and authorized enrollment">
-                  Connect unavailable
+                <button className="pi-connect-btn" type="button"
+                  disabled={!cloudPairing[pi.hardware_id]?.confirmed ||
+                    cloudPairing[pi.hardware_id]?.deadline <= Date.now() ||
+                    cloudConnectingId !== null || !!cloudRegistration[pi.hardware_id]}
+                  onClick={() => connectCloudPi(pi)}
+                  title="Explicitly authorize this physically verified Pi key">
+                  {cloudConnectingId === pi.hardware_id ? 'Connecting...' :
+                    cloudPairing[pi.hardware_id]?.confirmed ? 'Connect' : 'Connect unavailable'}
                 </button>
               </div>
             ))}

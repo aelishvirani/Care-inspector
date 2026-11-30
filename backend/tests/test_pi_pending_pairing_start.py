@@ -1,5 +1,8 @@
 """Technician-only initiation of cloud Pi pairing."""
 import unittest
+import base64
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from collector.pi_pairing_agent import public_key_b64, signed_message
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -42,9 +45,10 @@ class PendingPairingStartTests(unittest.TestCase):
         from datetime import datetime, timezone
         now = datetime.now(timezone.utc)
         self.hardware_id = "pi-0123456789abcdef"
+        self.key = Ed25519PrivateKey.generate()
         with sessions() as db:
             db.add(PiPendingDevice(
-                hardware_id=self.hardware_id, public_key_b64="A" * 43 + "=",
+                hardware_id=self.hardware_id, public_key_b64=public_key_b64(self.key),
                 hostname="care-inspector-pi", model="Raspberry Pi",
                 mac_address="", first_seen=now, last_seen=now,
             ))
@@ -96,6 +100,42 @@ class PendingPairingStartTests(unittest.TestCase):
             f"/api/pi-pending/device/{self.hardware_id}/challenge"
         )
         self.assertEqual(response.status_code, 404)
+
+    def test_signed_cloud_proof_is_consumed_and_not_enrolled(self):
+        started = self.start().json()
+        challenge = self.client.get(
+            f"/api/pi-pending/device/{self.hardware_id}/challenge"
+        ).json()
+        signature = base64.b64encode(self.key.sign(signed_message(
+            started["pairing_id"], self.hardware_id, challenge["challenge_b64"]
+        ))).decode()
+        endpoint = f"/api/pi-pending/device/{self.hardware_id}/prove"
+        response = self.client.post(endpoint, json={
+            "pairing_id": started["pairing_id"], "signature_b64": signature,
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "cloud_key_verified")
+        self.assertFalse(response.json()["registered"])
+        self.assertTrue(response.json()["physical_confirmation_required"])
+        self.assertEqual(self.client.post(endpoint, json={
+            "pairing_id": started["pairing_id"], "signature_b64": signature,
+        }).status_code, 409)
+        with self.sessions() as db:
+            self.assertEqual(db.query(PiRegisteredDevice).count(), 0)
+
+    def test_invalid_key_proof_consumes_challenge(self):
+        started = self.start().json()
+        challenge = self.client.get(
+            f"/api/pi-pending/device/{self.hardware_id}/challenge"
+        ).json()
+        other_key = Ed25519PrivateKey.generate()
+        bad_signature = base64.b64encode(other_key.sign(signed_message(
+            started["pairing_id"], self.hardware_id, challenge["challenge_b64"]
+        ))).decode()
+        endpoint = f"/api/pi-pending/device/{self.hardware_id}/prove"
+        body = {"pairing_id": started["pairing_id"], "signature_b64": bad_signature}
+        self.assertEqual(self.client.post(endpoint, json=body).status_code, 403)
+        self.assertEqual(self.client.post(endpoint, json=body).status_code, 409)
 
     def test_customer_cannot_start(self):
         self.user.role = "CUSTOMER"

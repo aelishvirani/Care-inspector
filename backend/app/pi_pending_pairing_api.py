@@ -8,6 +8,8 @@ physical confirmation before moving to proof_validated.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import secrets
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -22,6 +24,7 @@ from .database import SessionLocal
 from .models import User
 from .pi_pairing import PiPairingAttempt
 from .pi_pending_devices import PiPendingDevice
+from .pi_physical_confirmation import PiPhysicalConfirmation
 from .pi_registered_devices import PiRegisteredDevice
 
 router = APIRouter(
@@ -29,6 +32,13 @@ router = APIRouter(
 )
 PAIRING_TTL_SECONDS = 180
 MAX_ACTIVE_PER_TECHNICIAN = 5
+MAX_CODE_ATTEMPTS = 5
+CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+
+
+def _code_digest(salt: bytes, pairing_id: str, code: str) -> str:
+    return hashlib.sha256(salt + pairing_id.encode('ascii') + code.encode('ascii')).hexdigest()
+
 
 
 @router.post("/{hardware_id}/start", status_code=201)
@@ -154,14 +164,82 @@ def prove_pending_pi_key(hardware_id: str, request: PendingCloudProof):
             )
         except ValueError:
             verified = False
-        if verified:
-            pair.status = "cloud_key_verified"
-        db.commit()
         if not verified:
+            db.commit()
             raise HTTPException(403, "Invalid Raspberry Pi key proof")
+        code = ''.join(secrets.choice(CODE_ALPHABET) for _ in range(10))
+        salt = secrets.token_bytes(16)
+        db.add(PiPhysicalConfirmation(
+            pairing_id=pair.pairing_id,
+            salt_b64=base64.b64encode(salt).decode('ascii'),
+            code_digest=_code_digest(salt, pair.pairing_id, code),
+            attempts=0,
+            expires_at=pair.expires_at,
+        ))
+        pair.status = "cloud_key_verified"
+        db.commit()
         return {
             "pairing_id": pair.pairing_id,
             "status": "cloud_key_verified",
             "physical_confirmation_required": True,
             "registered": False,
+            "physical_code": code,
+        }
+
+
+class ConfirmPhysicalCode(BaseModel):
+    pairing_id: str = Field(min_length=36, max_length=36)
+    code: str = Field(min_length=10, max_length=12)
+
+
+@router.post("/{hardware_id}/confirm")
+def confirm_pending_pi_code(
+    hardware_id: str, request: ConfirmPhysicalCode,
+    user: User = Depends(get_current_user),
+):
+    """Technician confirms the code seen locally at the Pi's terminal.
+
+    Never issues cloud credentials. Connect requires the same technician and
+    an explicit later authorization within the original pairing expiry.
+    """
+    require_technician(user)
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        pair = db.get(PiPairingAttempt, request.pairing_id)
+        if pair is None or pair.actor_user_id != user.id or pair.hardware_id != hardware_id:
+            raise HTTPException(404, "Pairing attempt unavailable")
+        if pair.status != "cloud_key_verified":
+            raise HTTPException(409, "Pi key proof incomplete or code already used")
+        expiry = pair.expires_at
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        if now >= expiry:
+            pair.status = "expired"
+            db.commit()
+            raise HTTPException(410, "Verification expired")
+        entry = db.get(PiPhysicalConfirmation, pair.pairing_id)
+        if entry is None:
+            raise HTTPException(409, "Physical confirmation not available")
+        if entry.attempts >= MAX_CODE_ATTEMPTS:
+            raise HTTPException(429, "Too many verification attempts")
+        normalized = request.code.replace("-", "").upper()
+        salt = base64.b64decode(entry.salt_b64, validate=True)
+        valid = hmac.compare_digest(
+            entry.code_digest, _code_digest(salt, pair.pairing_id, normalized)
+        )
+        entry.attempts += 1
+        if not valid:
+            if entry.attempts >= MAX_CODE_ATTEMPTS:
+                pair.status = "physical_code_locked"
+            db.commit()
+            raise HTTPException(403, "Incorrect verification code")
+        pair.status = "proof_validated"
+        # A code is usable exactly once. Never expose it from another API.
+        db.delete(entry)
+        db.commit()
+        return {
+            "pairing_id": pair.pairing_id,
+            "status": "physical_presence_confirmed",
+            "registered": False,
+            "connect_available": True,
         }

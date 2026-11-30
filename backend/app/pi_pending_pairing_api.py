@@ -81,3 +81,36 @@ def start_pending_pairing(hardware_id: str, user: User = Depends(get_current_use
         "expires_in_seconds": PAIRING_TTL_SECONDS,
         "registered": False,
     }
+
+
+# The random challenge is not an authentication secret. Only a holder of the
+# Pi private key can produce a valid Ed25519 proof for it. Never return the
+# technician's future physical-confirmation code from this endpoint.
+device_router = APIRouter(prefix="/api/pi-pending/device", tags=["pi-pending-device"])
+
+
+@device_router.get("/{hardware_id}/challenge")
+def get_pi_pending_challenge(hardware_id: str):
+    """Allow an unregistered Pi to fetch a challenge awaiting its signature."""
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        pending = db.get(PiPendingDevice, hardware_id)
+        if pending is None or db.get(PiRegisteredDevice, hardware_id) is not None:
+            raise HTTPException(404, "No active pairing challenge")
+        attempt = db.scalar(
+            select(PiPairingAttempt).where(
+                PiPairingAttempt.hardware_id == hardware_id,
+                PiPairingAttempt.public_key_b64 == pending.public_key_b64,
+                PiPairingAttempt.status == "pending_cloud",
+                PiPairingAttempt.expires_at > now,
+            ).order_by(PiPairingAttempt.created_at.desc()).limit(1)
+        )
+        if attempt is None:
+            raise HTTPException(404, "No active pairing challenge")
+        return {
+            "pairing_id": attempt.pairing_id,
+            "hardware_id": hardware_id,
+            "challenge_b64": attempt.challenge_b64,
+            "expires_at": attempt.expires_at.isoformat(),
+            "status": "awaiting_pi_key_proof",
+        }

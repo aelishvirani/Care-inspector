@@ -41,6 +41,42 @@ def _code_digest(salt: bytes, pairing_id: str, code: str) -> str:
 
 
 
+@router.get("/{hardware_id}/status")
+def pending_pairing_status(hardware_id: str, user: User = Depends(get_current_user)):
+    """Read back technician-owned pairing state, never code/challenge/key.
+
+    Lets the UI recover after refresh or a lost confirmation response.
+    """
+    require_technician(user)
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        pair = db.scalar(
+            select(PiPairingAttempt).where(
+                PiPairingAttempt.hardware_id == hardware_id,
+                PiPairingAttempt.actor_user_id == user.id,
+                PiPairingAttempt.status.in_([
+                    "pending_cloud", "cloud_key_verified", "proof_validated",
+                ]),
+            ).order_by(PiPairingAttempt.created_at.desc()).limit(1)
+        )
+        if pair is None:
+            return {"status": "none", "connect_available": False}
+        expiry = pair.expires_at
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        valid = now < expiry
+        registered = db.get(PiRegisteredDevice, hardware_id) is not None
+        return {
+            "pairing_id": pair.pairing_id,
+            "status": pair.status if valid and not registered else (
+                "registered" if registered else "expired"
+            ),
+            "expires_at": expiry.isoformat(),
+            "connect_available": valid and pair.status == "proof_validated" and not registered,
+            "registered": registered,
+        }
+
+
 @router.post("/{hardware_id}/start", status_code=201)
 def start_pending_pairing(hardware_id: str, user: User = Depends(get_current_user)):
     """Create a challenge bound to the previously announced Pi public key."""
@@ -56,7 +92,7 @@ def start_pending_pairing(hardware_id: str, user: User = Depends(get_current_use
         active = db.scalar(
             select(func.count()).select_from(PiPairingAttempt).where(
                 PiPairingAttempt.actor_user_id == user.id,
-                PiPairingAttempt.status == "pending_cloud",
+                PiPairingAttempt.status.in_(["pending_cloud", "cloud_key_verified", "proof_validated"]),
                 PiPairingAttempt.expires_at > now,
             )
         )
@@ -65,7 +101,7 @@ def start_pending_pairing(hardware_id: str, user: User = Depends(get_current_use
         same_pi = db.scalar(
             select(PiPairingAttempt.pairing_id).where(
                 PiPairingAttempt.hardware_id == hardware_id,
-                PiPairingAttempt.status == "pending_cloud",
+                PiPairingAttempt.status.in_(["pending_cloud", "cloud_key_verified", "proof_validated"]),
                 PiPairingAttempt.expires_at > now,
             ).limit(1)
         )

@@ -12,7 +12,7 @@ import json
 from .pi_first_boot import prepare_identity
 from .pi_pairing_agent import load_or_create_private_key
 
-DOMAIN = b"care-inspector-pi-pending-announcement-v1\\x00"
+DOMAIN = b"care-inspector-pi-pending-announcement-v1\x00"
 
 
 def canonical_announcement(identity: dict[str, str]) -> bytes:

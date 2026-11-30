@@ -16,6 +16,7 @@ from backend.app import pi_pending_pairing_api
 from backend.app.auth import get_current_user
 from backend.app.models import User
 from backend.app.pi_pending_devices import PiPendingDevice
+from backend.app.pi_physical_confirmation import PiPhysicalConfirmation
 from backend.app.pi_pairing import PiPairingAttempt
 from backend.app.pi_registered_devices import PiRegisteredDevice
 
@@ -26,7 +27,7 @@ class PendingPairingStartTests(unittest.TestCase):
             "sqlite://", connect_args={"check_same_thread": False},
             poolclass=StaticPool,
         )
-        for model in (User, PiPendingDevice, PiPairingAttempt, PiRegisteredDevice):
+        for model in (User, PiPendingDevice, PiPairingAttempt, PiRegisteredDevice, PiPhysicalConfirmation):
             model.__table__.create(self.engine)
         sessions = sessionmaker(bind=self.engine)
         self.sessions = sessions
@@ -136,6 +137,71 @@ class PendingPairingStartTests(unittest.TestCase):
         body = {"pairing_id": started["pairing_id"], "signature_b64": bad_signature}
         self.assertEqual(self.client.post(endpoint, json=body).status_code, 403)
         self.assertEqual(self.client.post(endpoint, json=body).status_code, 409)
+
+    def signed_proof(self):
+        started = self.start().json()
+        challenge = self.client.get(
+            f"/api/pi-pending/device/{self.hardware_id}/challenge"
+        ).json()
+        signature = base64.b64encode(self.key.sign(signed_message(
+            started["pairing_id"], self.hardware_id, challenge["challenge_b64"]
+        ))).decode()
+        result = self.client.post(
+            f"/api/pi-pending/device/{self.hardware_id}/prove",
+            json={"pairing_id": started["pairing_id"], "signature_b64": signature},
+        )
+        self.assertEqual(result.status_code, 200, result.text)
+        return started["pairing_id"], result.json()["physical_code"]
+
+    def test_physical_code_confirms_only_with_correct_technician(self):
+        pairing_id, code = self.signed_proof()
+        with self.sessions() as db:
+            entry = db.get(PiPhysicalConfirmation, pairing_id)
+            self.assertIsNotNone(entry)
+            self.assertNotEqual(entry.code_digest, code)
+        url = f"/api/secure/management/pi-pending/{self.hardware_id}/confirm"
+        self.user.id = 99
+        self.assertEqual(self.client.post(
+            url, json={"pairing_id": pairing_id, "code": code},
+        ).status_code, 404)
+        self.user.id = 12
+        response = self.client.post(
+            url, json={"pairing_id": pairing_id, "code": code},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["connect_available"])
+        self.assertFalse(response.json()["registered"])
+        self.assertEqual(self.client.post(
+            url, json={"pairing_id": pairing_id, "code": code},
+        ).status_code, 409)
+        with self.sessions() as db:
+            self.assertEqual(db.get(PiPairingAttempt, pairing_id).status, "proof_validated")
+            self.assertIsNone(db.get(PiPhysicalConfirmation, pairing_id))
+            self.assertEqual(db.query(PiRegisteredDevice).count(), 0)
+
+    def test_wrong_code_five_times_locks_pairing(self):
+        pairing_id, code = self.signed_proof()
+        url = f"/api/secure/management/pi-pending/{self.hardware_id}/confirm"
+        for _ in range(5):
+            self.assertEqual(self.client.post(url, json={
+                "pairing_id": pairing_id, "code": "AAAAAAAAAA",
+            }).status_code, 403)
+        self.assertEqual(self.client.post(url, json={
+            "pairing_id": pairing_id, "code": code,
+        }).status_code, 409)
+
+    def test_expired_code_rejected(self):
+        from datetime import datetime, timedelta, timezone
+        pairing_id, code = self.signed_proof()
+        with self.sessions() as db:
+            attempt = db.get(PiPairingAttempt, pairing_id)
+            attempt.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            db.commit()
+        response = self.client.post(
+            f"/api/secure/management/pi-pending/{self.hardware_id}/confirm",
+            json={"pairing_id": pairing_id, "code": code},
+        )
+        self.assertEqual(response.status_code, 410)
 
     def test_customer_cannot_start(self):
         self.user.role = "CUSTOMER"

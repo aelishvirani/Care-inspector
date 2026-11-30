@@ -1,0 +1,83 @@
+"""Technician-only initiation of cloud Pi pairing."""
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from backend.app import pi_pending_pairing_api
+from backend.app.auth import get_current_user
+from backend.app.pi_pending_devices import PiPendingDevice
+from backend.app.pi_pairing import PiPairingAttempt
+from backend.app.pi_registered_devices import PiRegisteredDevice
+
+
+class PendingPairingStartTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine(
+            "sqlite://", connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        for model in (PiPendingDevice, PiPairingAttempt, PiRegisteredDevice):
+            model.__table__.create(self.engine)
+        sessions = sessionmaker(bind=self.engine)
+        self.sessions = sessions
+        patcher = patch.object(pi_pending_pairing_api, "SessionLocal", sessions)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.engine.dispose)
+        self.user = SimpleNamespace(id=12, role="TECHNICIAN")
+        app = FastAPI()
+        app.include_router(pi_pending_pairing_api.router)
+        app.dependency_overrides[get_current_user] = lambda: self.user
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        self.hardware_id = "pi-0123456789abcdef"
+        with sessions() as db:
+            db.add(PiPendingDevice(
+                hardware_id=self.hardware_id, public_key_b64="A" * 43 + "=",
+                hostname="care-inspector-pi", model="Raspberry Pi",
+                mac_address="", first_seen=now, last_seen=now,
+            ))
+            db.commit()
+
+    def start(self):
+        return self.client.post(
+            f"/api/secure/management/pi-pending/{self.hardware_id}/start"
+        )
+
+    def test_start_creates_non_enrolling_short_lived_attempt(self):
+        response = self.start()
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertFalse(response.json()["registered"])
+        self.assertEqual(response.json()["status"], "awaiting_pi_key_proof")
+        self.assertNotIn("code", response.json())
+        self.assertNotIn("challenge_b64", response.json())
+        with self.sessions() as db:
+            attempt = db.get(PiPairingAttempt, response.json()["pairing_id"])
+            self.assertEqual(attempt.status, "pending_cloud")
+            self.assertEqual(attempt.hardware_id, self.hardware_id)
+            self.assertEqual(db.query(PiRegisteredDevice).count(), 0)
+
+    def test_customer_cannot_start(self):
+        self.user.role = "CUSTOMER"
+        self.assertEqual(self.start().status_code, 403)
+
+    def test_repeated_start_rejected(self):
+        self.assertEqual(self.start().status_code, 201)
+        self.assertEqual(self.start().status_code, 409)
+
+    def test_unknown_hardware_rejected(self):
+        self.hardware_id = "pi-00000000deadbeef"
+        self.assertEqual(self.start().status_code, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

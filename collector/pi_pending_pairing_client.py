@@ -89,8 +89,12 @@ def prove_from_pi(backend_url: str, *, key_path: Path = DEFAULT_KEY_PATH,
 
 def main() -> None:
     backend_url, _ = load_service_settings(os.environ)
-    prove_from_pi(backend_url)
-    print("Raspberry Pi key verified over HTTPS; physical approval still required.")
+    result = prove_from_pi(backend_url)
+    code = result.get("physical_code")
+    if not isinstance(code, str) or len(code) != 10:
+        raise RuntimeError("Backend did not provide a physical verification code")
+    print("Care-Inspector physical verification code:", code)
+    print("Show this code to your on-site technician. It expires with the pairing window.")
 
 
 if __name__ == "__main__":

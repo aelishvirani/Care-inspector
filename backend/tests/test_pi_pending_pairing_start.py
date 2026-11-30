@@ -34,6 +34,7 @@ class PendingPairingStartTests(unittest.TestCase):
         self.user = SimpleNamespace(id=12, role="TECHNICIAN")
         app = FastAPI()
         app.include_router(pi_pending_pairing_api.router)
+        app.include_router(pi_pending_pairing_api.device_router)
         app.dependency_overrides[get_current_user] = lambda: self.user
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
@@ -66,6 +67,35 @@ class PendingPairingStartTests(unittest.TestCase):
             self.assertEqual(attempt.status, "pending_cloud")
             self.assertEqual(attempt.hardware_id, self.hardware_id)
             self.assertEqual(db.query(PiRegisteredDevice).count(), 0)
+
+    def test_pi_can_fetch_only_active_challenge(self):
+        started = self.start().json()
+        response = self.client.get(
+            f"/api/pi-pending/device/{self.hardware_id}/challenge"
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["pairing_id"], started["pairing_id"])
+        self.assertEqual(response.json()["status"], "awaiting_pi_key_proof")
+        self.assertNotIn("code", response.json())
+        self.assertNotIn("public_key_b64", response.json())
+
+    def test_pi_cannot_fetch_challenge_before_start(self):
+        response = self.client.get(
+            f"/api/pi-pending/device/{self.hardware_id}/challenge"
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_expired_challenge_not_delivered(self):
+        from datetime import datetime, timedelta, timezone
+        started = self.start().json()
+        with self.sessions() as db:
+            attempt = db.get(PiPairingAttempt, started["pairing_id"])
+            attempt.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            db.commit()
+        response = self.client.get(
+            f"/api/pi-pending/device/{self.hardware_id}/challenge"
+        )
+        self.assertEqual(response.status_code, 404)
 
     def test_customer_cannot_start(self):
         self.user.role = "CUSTOMER"

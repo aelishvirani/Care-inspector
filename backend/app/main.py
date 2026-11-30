@@ -1581,6 +1581,8 @@ app.include_router(pi_pending_router)
 
 from .pi_pending_pairing_api import router as pi_pending_pairing_router
 app.include_router(pi_pending_pairing_router)
+from .pi_pending_pairing_api import device_router as pi_pending_device_router
+app.include_router(pi_pending_device_router)
 
 from .pi_pairing_api import router as pi_pairing_router
 app.include_router(pi_pairing_router)

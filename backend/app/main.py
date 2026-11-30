@@ -36,6 +36,7 @@ from . import pi_cloud_challenges  # One-time Pi cloud authentication
 from . import pi_heartbeat  # Authenticated Pi presence
 from . import pi_target_config  # Staged per-Pi printer settings
 from . import pi_pending_devices  # Untrusted pre-registration sightings
+from . import pi_physical_confirmation  # Pending Pi one-time-code digests
 from .group_access import allowed_device_ids
 from .models import (
     Alert,

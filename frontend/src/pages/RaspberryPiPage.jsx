@@ -1,12 +1,43 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { CARE_INSPECTOR_SERVICE, readPiIdentity, verifyPiKeyPossession } from '../bluetooth/piIdentity'
-import { apiPost } from '../api/client'
+import { apiGet, apiPost } from '../api/client'
 import { isCareInspectorCandidate, visibleBleDevices } from '../bluetooth/localBleDevices'
 import '../styles/management.css'
 import '../styles/raspberry-pi.css'
 
 export default function RaspberryPiPage() {
   const [devices, setDevices] = useState([])
+  const [pendingPis, setPendingPis] = useState([])
+  const [pendingLoading, setPendingLoading] = useState(true)
+  const [pendingError, setPendingError] = useState('')
+
+  useEffect(() => {
+    let active = true
+    let inFlight = false
+    async function refreshPending() {
+      if (inFlight) return
+      inFlight = true
+      try {
+        const result = await apiGet('/secure/management/pi-pending')
+        if (!Array.isArray(result)) throw new Error('Invalid pending-device response')
+        if (active) {
+          setPendingPis(result)
+          setPendingError('')
+        }
+      } catch (err) {
+        if (active) setPendingError(err.message || 'Unable to load cloud-discovered Pis')
+      } finally {
+        inFlight = false
+        if (active) setPendingLoading(false)
+      }
+    }
+    refreshPending()
+    const timer = setInterval(refreshPending, 20000)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
+  }, [])
   const [localDevices, setLocalDevices] = useState([])
   const [localScanError, setLocalScanError] = useState('')
   const [localQuery, setLocalQuery] = useState('')
@@ -193,6 +224,44 @@ export default function RaspberryPiPage() {
       {error && <div role="alert" className="pi-alert pi-alert-error">{error}</div>}
       {localScanError && <div role="alert" className="pi-alert pi-alert-error">{localScanError}</div>}
       {notice && <div role="status" className="pi-alert pi-alert-info">{notice}</div>}
+
+      <section className="pi-devices" aria-labelledby="pi-cloud-pending-title">
+        <div className="pi-section-head">
+          <div>
+            <h2 id="pi-cloud-pending-title">Cloud-discovered Raspberry Pis</h2>
+            <p>Devices that announced themselves over HTTPS. Signatures show key possession, not physical ownership.</p>
+          </div>
+          <span className="pi-count">{pendingPis.length} pending</span>
+        </div>
+        {pendingError && <p role="alert" className="pi-alert pi-alert-error">{pendingError}</p>}
+        {pendingLoading ? (
+          <p className="pi-muted">Loading pending devices...</p>
+        ) : pendingPis.length === 0 ? (
+          <div className="pi-empty">
+            <h3>No cloud-discovered Pis yet</h3>
+            <p>Unregistered Raspberry Pis will appear here after sending an HTTPS announcement.</p>
+          </div>
+        ) : (
+          <div className="pi-device-list">
+            {pendingPis.map(pi => (
+              <div className="pi-device-row" key={pi.hardware_id}>
+                <div className="pi-device-icon" aria-hidden="true">⌁</div>
+                <div className="pi-device-copy">
+                  <strong>{pi.hostname}</strong>
+                  <span>{pi.model} · Last seen: {new Date(pi.last_seen).toLocaleString()}</span>
+                  <span>Hardware ID (self-reported): {pi.hardware_id}</span>
+                </div>
+                <span className="pi-status">Pending · Unverified</span>
+                <button className="pi-connect-btn" type="button" disabled
+                  title="Requires separate physical verification and authorized enrollment">
+                  Connect unavailable
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        <p className="pi-footer-note">Untrusted devices are not assigned to a customer and cannot access measurements or controls. List refreshes every 20 seconds.</p>
+      </section>
 
       <div className="pi-overview">
         <div className="pi-stat">

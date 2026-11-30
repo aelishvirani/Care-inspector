@@ -11,6 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 from backend.app import pi_pending_pairing_api
 from backend.app.auth import get_current_user
+from backend.app.models import User
 from backend.app.pi_pending_devices import PiPendingDevice
 from backend.app.pi_pairing import PiPairingAttempt
 from backend.app.pi_registered_devices import PiRegisteredDevice
@@ -22,7 +23,7 @@ class PendingPairingStartTests(unittest.TestCase):
             "sqlite://", connect_args={"check_same_thread": False},
             poolclass=StaticPool,
         )
-        for model in (PiPendingDevice, PiPairingAttempt, PiRegisteredDevice):
+        for model in (User, PiPendingDevice, PiPairingAttempt, PiRegisteredDevice):
             model.__table__.create(self.engine)
         sessions = sessionmaker(bind=self.engine)
         self.sessions = sessions

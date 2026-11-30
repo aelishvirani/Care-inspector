@@ -203,6 +203,43 @@ class PendingPairingStartTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 410)
 
+    def test_status_tracks_confirmed_pairing_and_excludes_code(self):
+        pairing_id, code = self.signed_proof()
+        status_url = f"/api/secure/management/pi-pending/{self.hardware_id}/status"
+        before = self.client.get(status_url)
+        self.assertEqual(before.status_code, 200)
+        self.assertFalse(before.json()["connect_available"])
+        self.assertEqual(before.json()["status"], "cloud_key_verified")
+        self.assertNotIn("physical_code", before.json())
+        self.assertNotIn("challenge_b64", before.json())
+        confirmed = self.client.post(
+            f"/api/secure/management/pi-pending/{self.hardware_id}/confirm",
+            json={"pairing_id": pairing_id, "code": code},
+        )
+        self.assertEqual(confirmed.status_code, 200)
+        after = self.client.get(status_url)
+        self.assertEqual(after.status_code, 200)
+        self.assertEqual(after.json()["status"], "proof_validated")
+        self.assertTrue(after.json()["connect_available"])
+
+    def test_verified_pairing_blocks_second_start(self):
+        pairing_id, code = self.signed_proof()
+        self.assertEqual(self.start().status_code, 409)
+        confirmed = self.client.post(
+            f"/api/secure/management/pi-pending/{self.hardware_id}/confirm",
+            json={"pairing_id": pairing_id, "code": code},
+        )
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertEqual(self.start().status_code, 409)
+
+    def test_customer_cannot_read_pairing_status(self):
+        self.start()
+        self.user.role = "CUSTOMER"
+        response = self.client.get(
+            f"/api/secure/management/pi-pending/{self.hardware_id}/status"
+        )
+        self.assertEqual(response.status_code, 403)
+
     def test_customer_cannot_start(self):
         self.user.role = "CUSTOMER"
         self.assertEqual(self.start().status_code, 403)

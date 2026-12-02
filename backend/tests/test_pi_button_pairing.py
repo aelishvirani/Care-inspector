@@ -28,7 +28,7 @@ class ButtonPairingTests(unittest.TestCase):
         self.assertIn("Physical verification code: ABCDEFGHJK", messages)
 
     def test_unregistered_timeout_does_not_authorize(self):
-        clocks = iter([0, 0, 181])
+        clocks = iter([0, 0, 181, 181])
         calls = []
         ok = on_button_press(
             "https://care.example.invalid",

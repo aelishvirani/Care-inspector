@@ -117,7 +117,7 @@ class ModemTCP:
             line = self.line(deadline)
 
             if line == "ERROR" or line.startswith("+CME ERROR"):
-                raise RuntimeError(f"DNS failed: {line}")
+                raise RetryableConnectionError(f"DNS failed: {line}")
 
             if line == "OK":
                 acknowledged = True
@@ -126,7 +126,7 @@ class ModemTCP:
                 fields = line.split(":", 1)[1].split(",")
 
                 if fields[0].strip() != "1":
-                    raise RuntimeError(f"DNS failed: {line}")
+                    raise RetryableConnectionError(f"DNS failed: {line}")
 
                 if len(fields) == 3:
                     name = fields[1].strip().strip('"')

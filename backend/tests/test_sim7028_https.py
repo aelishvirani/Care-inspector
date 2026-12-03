@@ -53,7 +53,7 @@ class SIM7028HTTPSTests(unittest.TestCase):
             "OK",
             "+CDNSGIP: 0,8",
         ]):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(RetryableConnectionError):
                 tcp.resolve("example.com")
 
     def test_dns_hostname_mismatch(self):

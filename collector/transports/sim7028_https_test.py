@@ -10,7 +10,7 @@ def main():
 
     status, response = post_json(
         host=sys.argv[1],
-        ip="104.16.231.132",
+        ip=None,
         path="/api/test/sim7028",
         payload={
             "device_id": "sim7028-test-001",

@@ -37,6 +37,50 @@ class ModemTCP:
             if line == expected:
                 return lines
 
+    def resolve(self, host):
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+            raise ValueError("Invalid DNS hostname")
+
+        self.modem.write(
+            f'AT+CDNSGIP="{host}"\r'.encode()
+        )
+
+        deadline = time.monotonic() + 70
+        address = None
+        acknowledged = False
+
+        while time.monotonic() < deadline:
+            line = self.line(deadline)
+
+            if line == "ERROR" or line.startswith("+CME ERROR"):
+                raise RuntimeError(f"DNS failed: {line}")
+
+            if line == "OK":
+                acknowledged = True
+
+            if line.startswith("+CDNSGIP:"):
+                fields = line.split(":", 1)[1].split(",")
+
+                if fields[0].strip() != "1":
+                    raise RuntimeError(f"DNS failed: {line}")
+
+                if len(fields) == 3:
+                    name = fields[1].strip().strip('"')
+                    if name.lower() != host.lower():
+                        raise RuntimeError("DNS hostname mismatch")
+
+                    value = fields[2].strip().strip('"')
+                    try:
+                        address = str(ipaddress.IPv4Address(value))
+                    except ValueError:
+                        continue
+
+            if address and acknowledged:
+                print("DNS resolved:", host, "->", address, flush=True)
+                return address
+
+        raise TimeoutError("DNS resolution timeout")
+
     def connect(self, ip):
         try:
             self.command("AT+CIPCLOSE=0", timeout=10)
@@ -159,7 +203,8 @@ class ModemTCP:
 def post_json(host, ip, path, payload, port="/dev/ttyACM0"):
     """Send JSON using Raspberry Pi-managed TLS over SIM7028."""
 
-    ipaddress.IPv4Address(ip)
+    if ip is not None:
+        ipaddress.IPv4Address(ip)
 
     if not re.fullmatch(r"[A-Za-z0-9.-]+", host):
         raise ValueError("Invalid hostname")
@@ -195,7 +240,7 @@ def post_json(host, ip, path, payload, port="/dev/ttyACM0"):
             incoming.write(tcp.receive())
 
         try:
-            tcp.connect(ip)
+            tcp.connect(ip if ip is not None else tcp.resolve(host))
 
             print("Starting TLS handshake", flush=True)
 

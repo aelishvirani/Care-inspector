@@ -1638,3 +1638,12 @@ from .printer_control import (
 app.include_router(
     printer_control_router
 )
+
+
+# Experimental SIM7028 receiver: disabled by default.
+import os as _test_env
+
+if _test_env.getenv("CARE_INSPECTOR_ENABLE_SIM7028_TEST") == "1":
+    from .sim7028_test_api import router as sim7028_test_router
+
+    app.include_router(sim7028_test_router)

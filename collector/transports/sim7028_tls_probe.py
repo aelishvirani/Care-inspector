@@ -40,6 +40,25 @@ def main():
         "/dev/ttyACM0", 115200, timeout=1
     ) as modem:
         modem.reset_input_buffer()
+
+        modem.write(b'AT+CIPCLOSE=0\r')
+        time.sleep(2)
+        modem.reset_input_buffer()
+
+        modem.write(b'AT+CIPOPEN=0,"TCP","104.16.231.132",443\r')
+
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            line = modem.readline().decode(errors="replace").strip()
+            if line:
+                print(line)
+            if line == "+CIPOPEN: 0,0":
+                break
+            if line == "ERROR":
+                raise RuntimeError("TCP connection failed")
+        else:
+            raise TimeoutError("TCP connection timeout")
+
         modem.write(f"AT+CIPSEND=0,{len(packet)}\r".encode())
         response = modem.read_until(b">")
         print("Modem prompt:", response)
@@ -60,3 +79,7 @@ def main():
             if line == "ERROR":
                 raise RuntimeError("TCP transmission failed")
         raise TimeoutError("No send acknowledgement")
+
+
+if __name__ == "__main__":
+    main()

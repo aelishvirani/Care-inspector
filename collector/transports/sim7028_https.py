@@ -8,6 +8,10 @@ import json
 import ipaddress
 
 
+class RetryableConnectionError(ConnectionError):
+    """Connection failed before HTTP request transmission."""
+
+
 class ModemTCP:
 
     def __init__(self, modem):
@@ -260,7 +264,7 @@ class ModemTCP:
             pass
 
 
-def post_json(host, ip, path, payload, port="/dev/ttyACM0"):
+def _post_json_once(host, ip, path, payload, port="/dev/ttyACM0"):
     """Send JSON using Raspberry Pi-managed TLS over SIM7028."""
 
     if ip is not None:
@@ -299,6 +303,8 @@ def post_json(host, ip, path, payload, port="/dev/ttyACM0"):
         def receive_tls():
             incoming.write(tcp.receive())
 
+        request_started = False
+
         try:
             tcp.ensure_network()
             tcp.connect(ip if ip is not None else tcp.resolve(host))
@@ -331,6 +337,7 @@ def post_json(host, ip, path, payload, port="/dev/ttyACM0"):
                 "\r\n"
             ).encode() + body
 
+            request_started = True
             remaining = request
 
             while remaining:
@@ -383,7 +390,48 @@ def post_json(host, ip, path, payload, port="/dev/ttyACM0"):
 
             return status, json.loads(body)
 
+        except ssl.SSLError:
+            raise
+
+        except (TimeoutError, ConnectionError) as exc:
+            if request_started:
+                raise
+
+            if str(exc) == "Network registration denied":
+                raise
+
+            raise RetryableConnectionError(str(exc)) from exc
+
         finally:
             tcp.close()
 
 
+
+
+def post_json(
+    host, ip, path, payload,
+    port="/dev/ttyACM0", attempts=3
+):
+    """Retry temporary failures before POST transmission."""
+
+    if not 1 <= attempts <= 3:
+        raise ValueError("Attempts must be between 1 and 3")
+
+    for attempt in range(attempts):
+        try:
+            return _post_json_once(
+                host, ip, path, payload, port
+            )
+
+        except RetryableConnectionError:
+            if attempt + 1 == attempts:
+                raise
+
+            delay = 2 ** (attempt + 1)
+
+            print(
+                f"Connection interrupted. Retrying in {delay}s",
+                flush=True
+            )
+
+            time.sleep(delay)

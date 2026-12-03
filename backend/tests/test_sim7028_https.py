@@ -1,7 +1,8 @@
+import ssl
 import unittest
 from unittest.mock import patch, MagicMock
 
-from collector.transports.sim7028_https import post_json, ModemTCP
+from collector.transports.sim7028_https import post_json, ModemTCP, RetryableConnectionError
 
 
 class SIM7028HTTPSTests(unittest.TestCase):
@@ -122,6 +123,64 @@ class SIM7028HTTPSTests(unittest.TestCase):
         ]):
             with self.assertRaises(ConnectionError):
                 tcp.ensure_network()
+
+
+
+    @patch("collector.transports.sim7028_https.time.sleep")
+    @patch("collector.transports.sim7028_https._post_json_once")
+    def test_retry_success(self, request, sleep):
+        request.side_effect = [
+            RetryableConnectionError("Connection timeout"),
+            (200, {"received": True}),
+        ]
+
+        result = post_json("example.com", None, "/test", {})
+
+        self.assertEqual(result, (200, {"received": True}))
+        self.assertEqual(request.call_count, 2)
+        sleep.assert_called_once_with(2)
+
+    @patch("collector.transports.sim7028_https.time.sleep")
+    @patch("collector.transports.sim7028_https._post_json_once")
+    def test_retry_limit(self, request, sleep):
+        request.side_effect = RetryableConnectionError("Unavailable")
+
+        with self.assertRaises(RetryableConnectionError):
+            post_json("example.com", None, "/test", {})
+
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(
+            [c.args for c in sleep.call_args_list],
+            [(2,), (4,)]
+        )
+
+    @patch("collector.transports.sim7028_https._post_json_once")
+    def test_certificate_failure_not_retried(self, request):
+        request.side_effect = ssl.SSLCertVerificationError(
+            "Invalid certificate"
+        )
+
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            post_json("example.com", None, "/test", {})
+
+        self.assertEqual(request.call_count, 1)
+
+    @patch("collector.transports.sim7028_https._post_json_once")
+    def test_uncertain_post_not_retried(self, request):
+        request.side_effect = TimeoutError("Response lost")
+
+        with self.assertRaises(TimeoutError):
+            post_json("example.com", None, "/test", {})
+
+        self.assertEqual(request.call_count, 1)
+
+    def test_invalid_attempts(self):
+        for attempts in (0, 4):
+            with self.assertRaises(ValueError):
+                post_json(
+                    "example.com", None, "/test", {},
+                    attempts=attempts
+                )
 
 
 if __name__ == "__main__":

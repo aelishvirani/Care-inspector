@@ -37,6 +37,66 @@ class ModemTCP:
             if line == expected:
                 return lines
 
+    def ensure_network(self, timeout=180):
+        print("Checking modem network", flush=True)
+
+        self.command("AT", timeout=10)
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+            lines = self.command("AT+CEREG?", timeout=15)
+            registered = False
+
+            for line in lines:
+                match = re.match(
+                    r"^\+CEREG:\s*\d+,(\d+)", line
+                )
+
+                if match:
+                    status = int(match.group(1))
+
+                    if status in (1, 5):
+                        registered = True
+                        break
+
+                    if status == 3:
+                        raise ConnectionError(
+                            "Network registration denied"
+                        )
+
+            if registered:
+                break
+
+            print("Waiting for network registration", flush=True)
+            time.sleep(5)
+
+        else:
+            raise TimeoutError("Network registration timeout")
+
+        print("Mobile network registered", flush=True)
+
+        lines = self.command("AT+NETOPEN?", timeout=15)
+
+        if "+NETOPEN: 1" in lines:
+            print("Network already active", flush=True)
+            return
+
+        if "+NETOPEN: 0" not in lines:
+            raise RuntimeError(f"Unexpected network state: {lines}")
+
+        self.command(
+            "AT+NETOPEN",
+            expected="+NETOPEN: 0",
+            timeout=130
+        )
+
+        lines = self.command("AT+NETOPEN?", timeout=15)
+
+        if "+NETOPEN: 1" not in lines:
+            raise ConnectionError("Network activation failed")
+
+        print("Network initialized successfully", flush=True)
+
     def resolve(self, host):
         if not re.fullmatch(r"[A-Za-z0-9.-]+", host):
             raise ValueError("Invalid DNS hostname")
@@ -240,6 +300,7 @@ def post_json(host, ip, path, payload, port="/dev/ttyACM0"):
             incoming.write(tcp.receive())
 
         try:
+            tcp.ensure_network()
             tcp.connect(ip if ip is not None else tcp.resolve(host))
 
             print("Starting TLS handshake", flush=True)

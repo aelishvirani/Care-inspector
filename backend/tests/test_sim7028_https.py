@@ -75,5 +75,54 @@ class SIM7028HTTPSTests(unittest.TestCase):
                 tcp.resolve("example.com")
 
 
+
+    def test_network_already_active(self):
+        tcp = ModemTCP(MagicMock())
+
+        with patch.object(tcp, "command", side_effect=[
+            ["OK"],
+            ["+CEREG: 0,5", "OK"],
+            ["+NETOPEN: 1", "OK"],
+        ]) as command:
+            tcp.ensure_network()
+            self.assertEqual(command.call_count, 3)
+
+    def test_network_automatic_activation(self):
+        tcp = ModemTCP(MagicMock())
+
+        with patch.object(tcp, "command", side_effect=[
+            ["OK"],
+            ["+CEREG: 0,5", "OK"],
+            ["+NETOPEN: 0", "OK"],
+            ["OK", "+NETOPEN: 0"],
+            ["+NETOPEN: 1", "OK"],
+        ]) as command:
+            tcp.ensure_network()
+            self.assertEqual(command.call_count, 5)
+
+    def test_network_registration_denied(self):
+        tcp = ModemTCP(MagicMock())
+
+        with patch.object(tcp, "command", side_effect=[
+            ["OK"],
+            ["+CEREG: 0,3", "OK"],
+        ]):
+            with self.assertRaises(ConnectionError):
+                tcp.ensure_network()
+
+    def test_network_activation_failed(self):
+        tcp = ModemTCP(MagicMock())
+
+        with patch.object(tcp, "command", side_effect=[
+            ["OK"],
+            ["+CEREG: 0,1", "OK"],
+            ["+NETOPEN: 0", "OK"],
+            ["OK", "+NETOPEN: 0"],
+            ["+NETOPEN: 0", "OK"],
+        ]):
+            with self.assertRaises(ConnectionError):
+                tcp.ensure_network()
+
+
 if __name__ == "__main__":
     unittest.main()

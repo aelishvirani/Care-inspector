@@ -29,6 +29,16 @@ def post_json(base_url, path, payload, *,
         port=port,
     )
 
+    if (
+        status == 410
+        and path == "/api/pi-auth/prove"
+        and isinstance(response, dict)
+        and response.get("detail") == "Challenge expired"
+    ):
+        raise ConnectionError(
+            "Authentication challenge expired; fresh challenge required"
+        )
+
     if 500 <= status <= 599:
         raise ConnectionError(
             "Care-Inspector server temporarily unavailable"

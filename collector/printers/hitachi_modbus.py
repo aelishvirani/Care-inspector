@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
+from inspect import signature
 
 from pymodbus.client import AsyncModbusTcpClient
 
@@ -88,10 +89,18 @@ class HitachiModbusPrinter(PrinterDriver):
         address: int,
         count: int = 1,
     ) -> list[int]:
-        response = await self.client.read_input_registers(
+        read = self.client.read_input_registers
+        parameters = signature(read).parameters
+
+        if "slave" in parameters:
+            id_argument = {"slave": self.device_id}
+        else:
+            id_argument = {"device_id": self.device_id}
+
+        response = await read(
             address=address,
             count=count,
-            device_id=self.device_id,
+            **id_argument,
         )
 
         if response.isError():

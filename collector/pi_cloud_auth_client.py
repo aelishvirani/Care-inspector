@@ -79,7 +79,7 @@ def authenticate_pi(hardware_id: str, post, key) -> dict:
     return proof
 
 
-def authenticate_from_pi(backend_url: str, key_path: Path = DEFAULT_KEY_PATH) -> dict:
+def authenticate_from_pi(backend_url: str, key_path: Path = DEFAULT_KEY_PATH, *, post=post_json) -> dict:
     # Never create a replacement key for a Pi that is already registered.
     if not key_path.is_file():
         raise FileNotFoundError("Pi identity key missing; complete device setup first")
@@ -90,6 +90,6 @@ def authenticate_from_pi(backend_url: str, key_path: Path = DEFAULT_KEY_PATH) ->
     key = load_or_create_private_key(key_path)
     return authenticate_pi(
         "pi-" + serial,
-        lambda path, data: post_json(backend_url, path, data),
+        lambda path, data: post(backend_url, path, data),
         key,
     )

@@ -93,11 +93,11 @@ def send_measurement(backend_url: str, hardware_id: str, key, reading: dict,
 
 
 def send_from_pi(backend_url: str, reading: dict,
-                 key_path: Path = DEFAULT_KEY_PATH) -> dict:
+                 key_path: Path = DEFAULT_KEY_PATH, *, post=post_json) -> dict:
     if not key_path.is_file():
         raise FileNotFoundError("Registered Pi signing key missing")
     serial = hardware_serial()
     if not serial:
         raise RuntimeError("Raspberry Pi hardware ID unavailable")
     key = load_or_create_private_key(key_path)
-    return send_measurement(backend_url, "pi-" + serial, key, reading)
+    return send_measurement(backend_url, "pi-" + serial, key, reading, post=post)

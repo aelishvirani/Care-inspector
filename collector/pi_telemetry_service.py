@@ -16,6 +16,8 @@ from .pi_cloud_service import load_service_settings
 from .pi_driver_registry import build_pi_driver
 from .pi_printer_discovery import load_targets, fetch_remote_targets
 from .pi_telemetry_client import send_from_pi
+from .transports.cloud_transaction import cloud_transaction
+from urllib.parse import urlsplit
 from .printer_detection import PrinterTarget, detect_configured_printers
 from .hitachi_identity_probe import probe_hitachi_modbus
 
@@ -111,6 +113,32 @@ async def run_service(environ=None, *, get_target=get_single_target,
     interval = int(env.get("CARE_INSPECTOR_PI_TELEMETRY_SECONDS", "5"))
     if not 1 <= interval <= 3600:
         raise ValueError("Telemetry interval must be 1–3600 seconds")
+    mode = env.get(
+        "CARE_INSPECTOR_TRANSPORT", "https"
+    ).strip().lower()
+
+    if mode not in ("https", "sim7028"):
+        raise ValueError("Unsupported cloud transport")
+
+    monitor_options = {}
+
+    if mode == "sim7028":
+        if urlsplit(backend_url).scheme != "https":
+            raise ValueError("SIM7028 requires HTTPS")
+
+        if env.get(
+            "CARE_INSPECTOR_PRINTER_CONFIG_SOURCE", "local"
+        ).strip() == "cloud":
+            raise ValueError(
+                "Cloud target configuration over SIM7028 is not implemented yet"
+            )
+
+        def send(url, reading):
+            with cloud_transaction(env) as post:
+                return send_from_pi(url, reading, post=post)
+
+        monitor_options["send"] = send
+
     if stop is None:
         stop = asyncio.Event()
     # A printer may still be booting (or the cloud target source may be
@@ -134,6 +162,7 @@ async def run_service(environ=None, *, get_target=get_single_target,
         await monitor(
             backend_url, target, printer_id,
             interval_seconds=interval, should_stop=stop.is_set,
+            **monitor_options,
         )
         return
 

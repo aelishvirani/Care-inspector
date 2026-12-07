@@ -12,6 +12,9 @@ import threading
 from urllib.parse import urlsplit
 
 from .pi_cloud_heartbeat import heartbeat_loop
+from .pi_cloud_auth_client import authenticate_from_pi
+from .pi_cloud_reconnect import authenticate_with_retries
+from .transports.cloud_transaction import cloud_transaction
 
 
 def load_service_settings(environ=None):
@@ -46,6 +49,39 @@ def run_service(environ=None, *, heartbeat=heartbeat_loop):
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, handle_shutdown)
         signal.signal(signal.SIGINT, handle_shutdown)
+
+    env = os.environ if environ is None else environ
+    mode = env.get(
+        "CARE_INSPECTOR_TRANSPORT", "https"
+    ).strip().lower()
+
+    if mode not in ("https", "sim7028"):
+        raise ValueError("Unsupported cloud transport")
+
+    if mode == "sim7028":
+        if urlsplit(backend_url).scheme != "https":
+            raise ValueError("SIM7028 requires HTTPS")
+
+        def authenticate(url):
+            with cloud_transaction(env) as post:
+                return authenticate_from_pi(url, post=post)
+
+        def reconnect(url, **kwargs):
+            return authenticate_with_retries(
+                url,
+                authenticate=authenticate,
+                sleep=stop.wait,
+                **kwargs
+            )
+
+        heartbeat(
+            backend_url,
+            interval_seconds=interval,
+            authenticate_with_retry=reconnect,
+            should_stop=stop.is_set,
+            sleep=stop.wait,
+        )
+        return
 
     # Waits between successful check-ins can be interrupted on shutdown.
     heartbeat(

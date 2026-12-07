@@ -64,7 +64,7 @@ def announce_printers(backend_url: str, hardware_id: str, key,
 
 
 def announce_from_pi(backend_url: str, printers: list[dict],
-                     key_path: Path = DEFAULT_KEY_PATH) -> dict:
+                     key_path: Path = DEFAULT_KEY_PATH, *, post=post_json) -> dict:
     if not key_path.is_file():
         raise FileNotFoundError("Registered Pi key missing")
     serial = hardware_serial()
@@ -73,5 +73,5 @@ def announce_from_pi(backend_url: str, printers: list[dict],
         raise RuntimeError("Pi hardware serial and MAC required for discovery")
     key = load_or_create_private_key(key_path)
     return announce_printers(
-        backend_url, "pi-" + serial, key, mac, printers,
+        backend_url, "pi-" + serial, key, mac, printers, post=post,
     )

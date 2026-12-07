@@ -14,6 +14,8 @@ from pathlib import Path
 from .hitachi_identity_probe import probe_hitachi_modbus
 from .printer_detection import PrinterTarget, detect_and_announce, _validate_target
 from .pi_cloud_service import load_service_settings
+from .pi_signed_discovery_client import announce_from_pi
+from .transports.cloud_transaction import cloud_transaction
 
 
 def parse_targets(data: dict) -> list[PrinterTarget]:
@@ -104,7 +106,20 @@ def main() -> None:
         targets = [target] if target is not None else []
     else:
         raise ValueError("Printer config source must be local, cloud or direct-link")
-    result = discover_configured_hitachi(backend_url, targets)
+    mode = os.environ.get(
+        "CARE_INSPECTOR_TRANSPORT", "https"
+    ).strip().lower()
+
+    if mode not in ("https", "sim7028"):
+        raise ValueError("Unsupported cloud transport")
+
+    def announce(url, printers):
+        with cloud_transaction() as post:
+            return announce_from_pi(url, printers, post=post)
+
+    result = discover_configured_hitachi(
+        backend_url, targets, announce=announce
+    )
     # Never print cloud secrets, private keys, IPs, or printer serial numbers.
     print("Printer discovery completed; announced:",
           sum(p.get("status") in {"unassigned", "known"}

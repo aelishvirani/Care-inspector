@@ -192,5 +192,41 @@ class PiTelemetryTests(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
 
 
+
+    def test_extended_telemetry_fields_stored(self):
+        extra = {
+            "model_name": "UX-D150W",
+            "serial_number": 1552606,
+            "ink_name": "1072K",
+            "ink_operating_time_hours": 1206,
+            "cumulative_operation_time_hours": 24064,
+            "ink_remaining_raw": 3,
+            "ink_remaining_label": "level_3",
+            "makeup_remaining_raw": 3,
+            "makeup_remaining_label": "level_3",
+        }
+
+        response, _, _ = self.send(
+            measurement=self.payload(**extra)
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+
+        with self.session() as db:
+            row = db.scalars(select(Measurement)).one()
+            device = db.get(Device, self.device_id)
+
+            for field, value in extra.items():
+                self.assertEqual(getattr(row, field), value)
+                self.assertEqual(getattr(device, field), value)
+
+    def test_extended_field_tampering_rejected(self):
+        response, _, _ = self.send(
+            measurement=self.payload(ink_remaining_raw=6),
+            signed=self.payload(ink_remaining_raw=3),
+        )
+        self.assertEqual(response.status_code, 403)
+
+
 if __name__ == "__main__":
     unittest.main()

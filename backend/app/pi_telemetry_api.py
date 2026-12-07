@@ -39,6 +39,20 @@ class PiMeasurement(BaseModel):
     ink_level_percent: int | None = Field(default=None, ge=0, le=100)
     makeup_level_percent: int | None = Field(default=None, ge=0, le=100)
 
+    model_name: str | None = Field(default=None, max_length=100)
+    serial_number: int | None = Field(default=None, ge=0, le=4294967295)
+    ink_name: str | None = Field(default=None, max_length=100)
+
+    ink_operating_time_hours: int | None = Field(default=None, ge=0)
+    cumulative_operation_time_hours: int | None = Field(default=None, ge=0)
+
+    ink_remaining_raw: int | None = Field(default=None, ge=0, le=65535)
+    ink_remaining_label: str | None = Field(default=None, max_length=40)
+
+    makeup_remaining_raw: int | None = Field(default=None, ge=0, le=65535)
+    makeup_remaining_label: str | None = Field(default=None, max_length=40)
+
+
 
 class SignedPiMeasurement(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -51,7 +65,23 @@ class SignedPiMeasurement(BaseModel):
 def telemetry_message(challenge_id: str, hardware_id: str,
                       nonce_b64: str, measurement: PiMeasurement) -> bytes:
     encoded = json.dumps(
-        measurement.model_dump(mode="json"),
+        measurement.model_dump(
+            mode="json",
+            exclude={
+                field for field in (
+                    "model_name",
+                    "serial_number",
+                    "ink_name",
+                    "ink_operating_time_hours",
+                    "cumulative_operation_time_hours",
+                    "ink_remaining_raw",
+                    "ink_remaining_label",
+                    "makeup_remaining_raw",
+                    "makeup_remaining_label",
+                )
+                if field not in measurement.model_fields_set
+            },
+        ),
         sort_keys=True, separators=(",", ":"), ensure_ascii=True,
     ).encode("ascii")
     return (DOMAIN + cloud_message(challenge_id, hardware_id, nonce_b64) +
@@ -131,6 +161,21 @@ def ingest_signed_telemetry(request: SignedPiMeasurement):
         device.pressure_mpa = measurement.pressure_mpa
         device.ink_level_percent = measurement.ink_level_percent
         device.makeup_level_percent = measurement.makeup_level_percent
+
+        for field in (
+            "model_name",
+            "serial_number",
+            "ink_name",
+            "ink_operating_time_hours",
+            "cumulative_operation_time_hours",
+            "ink_remaining_raw",
+            "ink_remaining_label",
+            "makeup_remaining_raw",
+            "makeup_remaining_label",
+        ):
+            if field in measurement.model_fields_set:
+                setattr(device, field, getattr(measurement, field))
+
 
         set_alert(
             db, device_id=device.device_id, alert_type="offline",

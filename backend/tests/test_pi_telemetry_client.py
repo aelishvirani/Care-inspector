@@ -78,5 +78,50 @@ class PiTelemetryClientTests(unittest.TestCase):
                 )
 
 
+
+    def test_extended_measurement_signature_parity(self):
+        extra = {
+            "model_name": "UX-D150W",
+            "serial_number": 1552606,
+            "ink_name": "1072K",
+            "ink_operating_time_hours": 1206,
+            "cumulative_operation_time_hours": 24064,
+            "ink_remaining_raw": 3,
+            "ink_remaining_label": "level_3",
+            "makeup_remaining_raw": 3,
+            "makeup_remaining_label": "level_3",
+        }
+
+        normalized = normalize_measurement(
+            dict(self.reading, **extra)
+        )
+
+        for field, value in extra.items():
+            self.assertEqual(normalized[field], value)
+
+        self.assertEqual(
+            client_message(
+                self.cid, self.hardware, self.nonce, normalized
+            ),
+            server_message(
+                self.cid, self.hardware, self.nonce,
+                PiMeasurement.model_validate(normalized),
+            ),
+        )
+
+    def test_invalid_extended_fields_rejected(self):
+        for extra in (
+            {"serial_number": -1},
+            {"ink_remaining_raw": 65536},
+            {"ink_operating_time_hours": -1},
+            {"model_name": 123},
+        ):
+            with self.subTest(extra=extra):
+                with self.assertRaises(ValueError):
+                    normalize_measurement(
+                        dict(self.reading, **extra)
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

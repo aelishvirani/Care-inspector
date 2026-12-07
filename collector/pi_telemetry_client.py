@@ -19,6 +19,11 @@ FIELDS = (
     "device_id", "timestamp", "status", "print_count",
     "temperature_c", "pressure_mpa", "ink_level_percent",
     "makeup_level_percent",
+    "model_name", "serial_number", "ink_name",
+    "ink_operating_time_hours",
+    "cumulative_operation_time_hours",
+    "ink_remaining_raw", "ink_remaining_label",
+    "makeup_remaining_raw", "makeup_remaining_label",
 )
 
 
@@ -63,6 +68,37 @@ def normalize_measurement(reading: dict) -> dict:
         if field == "pressure_mpa" and not 0 <= value <= 10:
             raise ValueError("Invalid pressure")
         result[field] = value
+    for field, limit in (
+        ("model_name", 100),
+        ("ink_name", 100),
+        ("ink_remaining_label", 40),
+        ("makeup_remaining_label", 40),
+    ):
+        if field not in reading:
+            continue
+        value = reading[field]
+        if value is not None and (
+            not isinstance(value, str) or len(value) > limit
+        ):
+            raise ValueError(f"Invalid {field}")
+        result[field] = value
+
+    for field, maximum in (
+        ("serial_number", 4294967295),
+        ("ink_operating_time_hours", 4294967295),
+        ("cumulative_operation_time_hours", 4294967295),
+        ("ink_remaining_raw", 65535),
+        ("makeup_remaining_raw", 65535),
+    ):
+        if field not in reading:
+            continue
+        value = reading[field]
+        if value is not None and (
+            type(value) is not int or not 0 <= value <= maximum
+        ):
+            raise ValueError(f"Invalid {field}")
+        result[field] = value
+
     return result
 
 

@@ -275,5 +275,58 @@ class PiTelemetryServiceTests(unittest.TestCase):
 
 
 
+
+    def test_recovers_after_modbus_read_failure(self):
+        from pymodbus.exceptions import ModbusIOException
+
+        async def scenario():
+            stop = False
+
+            first = Mock()
+            first.connect = AsyncMock(return_value=True)
+            first.read_measurement = AsyncMock(
+                side_effect=ModbusIOException("No response after retries")
+            )
+            first.disconnect = AsyncMock()
+
+            second = Mock()
+            second.connect = AsyncMock(return_value=True)
+            second.read_measurement = AsyncMock(return_value=self.reading)
+            second.disconnect = AsyncMock()
+
+            drivers = Mock(side_effect=[first, second])
+            sleep = AsyncMock()
+            sent = []
+
+            def send(url, reading):
+                nonlocal stop
+                sent.append(reading)
+                stop = True
+                return {
+                    "status": "stored",
+                    "device_id": self.printer_id,
+                }
+
+            await asyncio.wait_for(
+                monitor_one_printer(
+                    "https://example.invalid",
+                    self.target,
+                    self.printer_id,
+                    build_driver=drivers,
+                    send=send,
+                    sleep=sleep,
+                    should_stop=lambda: stop,
+                ),
+                timeout=5,
+            )
+
+            self.assertEqual(drivers.call_count, 2)
+            self.assertEqual(sent, [self.reading])
+            sleep.assert_awaited_once_with(5)
+            first.disconnect.assert_awaited_once()
+            second.disconnect.assert_awaited_once()
+
+        asyncio.run(scenario())
+
 if __name__ == "__main__":
     unittest.main()

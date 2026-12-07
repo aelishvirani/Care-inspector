@@ -11,6 +11,7 @@ import logging
 import os
 import signal
 from pathlib import Path
+from pymodbus.exceptions import ModbusIOException, ConnectionException
 
 from .pi_cloud_service import load_service_settings
 from .pi_driver_registry import build_pi_driver
@@ -97,7 +98,10 @@ async def monitor_one_printer(
         except (PermissionError, FileNotFoundError, ValueError):
             # Never retry a broken identity, bad configuration, or denied access.
             raise
-        except (ConnectionError, TimeoutError, OSError, RuntimeError) as exc:
+        except (
+            ConnectionError, TimeoutError, OSError,
+            RuntimeError, ModbusIOException, ConnectionException,
+        ) as exc:
             LOG.warning("Pi telemetry interrupted: %s", type(exc).__name__)
             if not should_stop():
                 await sleep(retry_seconds)

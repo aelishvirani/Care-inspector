@@ -4,6 +4,7 @@ This is a transport/auth retry worker, NOT a connected telemetry session.
 Successful key proof does not grant API permissions or mark a Pi online.
 """
 import random
+import ssl
 import time
 
 from .pi_cloud_auth_client import authenticate_from_pi
@@ -48,7 +49,7 @@ def authenticate_with_retries(
             if on_authenticated is not None:
                 on_authenticated(result)
             return True
-        except (PermissionError, FileNotFoundError):
+        except (PermissionError, FileNotFoundError, ssl.SSLCertVerificationError):
             # Both inherit OSError; reject credentials and missing keys immediately.
             raise
         except (ConnectionError, TimeoutError, OSError) as exc:

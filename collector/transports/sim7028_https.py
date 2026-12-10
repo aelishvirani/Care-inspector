@@ -179,6 +179,8 @@ class ModemTCP:
 
                 if b">" in prompt:
                     break
+                if b"+IPCLOSE:" in prompt or b"+CIPERROR" in prompt:
+                    raise ConnectionError("SIM7028 TCP connection interrupted")
                 if b"ERROR" in prompt:
                     raise RuntimeError(repr(prompt))
             else:
@@ -204,8 +206,11 @@ class ModemTCP:
                     print("TCP sent:", len(chunk), flush=True)
                     break
 
+                if line.startswith(("+IPCLOSE:", "+CIPERROR")):
+                    raise ConnectionError("SIM7028 TCP connection interrupted")
+
                 if line == "ERROR":
-                    raise RuntimeError("TCP send failed")
+                    raise ConnectionError("SIM7028 TCP send failed")
 
     def receive(self, timeout=180):
         deadline = time.monotonic() + timeout

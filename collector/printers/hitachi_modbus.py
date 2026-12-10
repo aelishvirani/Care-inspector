@@ -486,10 +486,22 @@ class HitachiModbusPrinter(PrinterDriver):
                 "remote operation is not allowed"
             )
 
-        response = await self.client.write_register(
+        write = self.client.write_register
+        parameters = signature(write).parameters
+
+        if "slave" in parameters:
+            id_argument = {"slave": self.device_id}
+        elif "device_id" in parameters:
+            id_argument = {"device_id": self.device_id}
+        else:
+            raise RuntimeError(
+                "Unsupported PyModbus write interface"
+            )
+
+        response = await write(
             address=self.REG_REMOTE_OPERATION,
             value=value,
-            device_id=self.device_id,
+            **id_argument,
         )
 
         if response.isError():

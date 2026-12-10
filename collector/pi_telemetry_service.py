@@ -154,7 +154,10 @@ async def run_service(environ=None, *, get_target=get_single_target,
             printer_id = await asyncio.to_thread(identify, target)
         except (PermissionError, FileNotFoundError, ValueError):
             raise
-        except (ConnectionError, TimeoutError, OSError) as exc:
+        except (
+            ConnectionError, TimeoutError, OSError,
+            ModbusIOException, ConnectionException,
+        ) as exc:
             LOG.warning("Pi telemetry startup interrupted: %s", type(exc).__name__)
             try:
                 await asyncio.wait_for(stop.wait(), timeout=5)

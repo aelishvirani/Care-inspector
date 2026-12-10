@@ -26,6 +26,7 @@ from .alerts import evaluate_measurement, set_alert
 from .database import Base, SessionLocal, engine
 from . import device_groups  # Register group models
 from . import printer_connections  # Register connection models
+from . import pi_command_queue
 from . import printer_commands  # Register command models
 from . import collectors  # Register collector identities
 from . import printer_discovery_links  # Persist Pi-to-printer inventory
@@ -1602,6 +1603,14 @@ app.include_router(pi_signed_discovery_router)
 
 from .pi_telemetry_api import router as pi_telemetry_router
 app.include_router(pi_telemetry_router)
+
+from .pi_commands_api import router as pi_commands_router
+app.include_router(pi_commands_router)
+
+from .pi_command_delivery_api import router as pi_command_delivery_router
+app.include_router(pi_command_delivery_router)
+
+
 
 from .pi_target_config_api import router as pi_target_config_router
 app.include_router(pi_target_config_router)

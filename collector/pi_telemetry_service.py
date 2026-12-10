@@ -17,6 +17,7 @@ from .pi_cloud_service import load_service_settings
 from .pi_driver_registry import build_pi_driver
 from .pi_printer_discovery import load_targets, fetch_remote_targets
 from .pi_telemetry_client import send_from_pi
+from .pi_command_service import fetch_once
 from .transports.cloud_transaction import cloud_transaction
 from urllib.parse import urlsplit
 from .printer_detection import PrinterTarget, detect_configured_printers
@@ -91,6 +92,11 @@ async def monitor_one_printer(
                 result = await asyncio.to_thread(send, backend_url, reading)
                 if result.get("status") != "stored" or result.get("device_id") != printer_id:
                     raise PermissionError("Cloud did not acknowledge the expected printer")
+                if not should_stop() and os.environ.get(
+                    "CARE_INSPECTOR_ENABLE_COMMAND_POLLING", "0"
+                ) == "1":
+                    await asyncio.to_thread(fetch_once)
+
                 if not should_stop():
                     await sleep(interval_seconds)
         except asyncio.CancelledError:

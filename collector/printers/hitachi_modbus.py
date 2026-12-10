@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Any
 from inspect import signature
@@ -107,6 +108,8 @@ class HitachiModbusPrinter(PrinterDriver):
             raise RuntimeError(
                 f"Modbus error at 0x{address:04X}: {response}"
             )
+
+        await asyncio.sleep(0.2)
 
         return response.registers
 

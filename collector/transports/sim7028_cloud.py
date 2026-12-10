@@ -45,6 +45,16 @@ def post_json(base_url, path, payload, *,
         )
 
     if not 200 <= status < 300:
+        import logging
+        detail = response.get("detail") if isinstance(response, dict) else None
+
+        logging.getLogger(__name__).error(
+            "Cloud request rejected: path=%s status=%s detail=%s",
+            path,
+            status,
+            detail if isinstance(detail, str) else "See backend validation logs",
+        )
+
         raise PermissionError(
             "Care-Inspector rejected device request"
         )

@@ -14,7 +14,8 @@ class PiOperationExecutorTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.db = Path(self.directory.name) / "simulation.db"
         self.env = {
-            "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMANDS": "1"
+            "CARE_INSPECTOR_ENABLE_SIMULATION_COMMANDS": "1",
+            "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMANDS": "0"
         }
         self.command = {
             "command_id": str(uuid4()),

@@ -306,3 +306,269 @@ def acknowledge_command(request: CommandAckProof):
             "state": "completed",
             "physical_execution": False,
         }
+
+
+from .pi_command_crypto import (
+    simulation_fetch_message,
+    simulation_ack_message,
+)
+
+
+@router.post("/simulation/fetch")
+def fetch_simulation_commands(request: CommandFetchProof):
+    with SessionLocal() as db:
+        now = datetime.now(timezone.utc)
+
+        challenge = db.get(
+            PiCloudChallenge, request.challenge_id
+        )
+
+        if (
+            challenge is None
+            or challenge.hardware_id != request.hardware_id
+        ):
+            raise HTTPException(404, "Challenge unavailable")
+
+        if challenge.state != "pending":
+            raise HTTPException(409, "Challenge already used")
+
+        if aware(challenge.expires_at) <= now:
+            raise HTTPException(410, "Challenge expired")
+
+        pi = db.get(
+            PiRegisteredDevice, request.hardware_id
+        )
+
+        if pi is None or pi.status not in {
+            "registered",
+            "registered_awaiting_cloud_auth",
+        }:
+            raise HTTPException(403, "Pi not registered")
+
+        try:
+            key = Ed25519PublicKey.from_public_bytes(
+                decode_b64(pi.public_key_b64, 32)
+            )
+
+            key.verify(
+                decode_b64(request.signature_b64, 64),
+                simulation_fetch_message(
+                    challenge.challenge_id,
+                    pi.hardware_id,
+                    challenge.nonce_b64,
+                ),
+            )
+
+        except (InvalidSignature, ValueError, UnicodeError):
+            raise HTTPException(403, "Invalid command signature")
+
+        consumed = db.execute(
+            update(PiCloudChallenge)
+            .execution_options(synchronize_session=False)
+            .where(
+                PiCloudChallenge.challenge_id
+                == request.challenge_id,
+                PiCloudChallenge.state == "pending",
+                PiCloudChallenge.expires_at > now,
+            )
+            .values(state="commands_fetched")
+        )
+
+        if consumed.rowcount != 1:
+            db.rollback()
+            raise HTTPException(409, "Challenge unavailable")
+
+        db.execute(
+            update(PiQueuedCommand)
+            .execution_options(synchronize_session=False)
+            .where(
+                PiQueuedCommand.hardware_id == pi.hardware_id,
+                PiQueuedCommand.state == "queued",
+                PiQueuedCommand.expires_at <= now,
+            )
+            .values(state="expired")
+        )
+
+        commands = db.scalars(
+            select(PiQueuedCommand)
+            .where(
+                PiQueuedCommand.hardware_id == pi.hardware_id,
+                PiQueuedCommand.state == "queued",
+                PiQueuedCommand.command.in_(["start", "stop"]),
+                PiQueuedCommand.expires_at > now,
+            )
+            .order_by(PiQueuedCommand.created_at)
+            .limit(1)
+        ).all()
+
+        delivered = []
+
+        for command in commands:
+            link = db.get(
+                PrinterDiscoveryLink, command.device_id
+            )
+            device = db.get(Device, command.device_id)
+
+            if (
+                link is None
+                or link.collector_id
+                != collector_id_for_pi(pi.hardware_id)
+                or device is None
+                or device.customer_id is None
+            ):
+                continue
+
+            claimed = db.execute(
+                update(PiQueuedCommand)
+            .execution_options(synchronize_session=False)
+                .where(
+                    PiQueuedCommand.command_id
+                    == command.command_id,
+                    PiQueuedCommand.state == "queued",
+                    PiQueuedCommand.expires_at > now,
+                )
+                .values(
+                    state="delivered",
+                    delivered_at=now,
+                )
+            )
+
+            if claimed.rowcount != 1:
+                continue
+
+            delivered.append({
+                "command_id": command.command_id,
+                "device_id": command.device_id,
+                "command": command.command,
+                "expires_at": aware(
+                    command.expires_at
+                ).isoformat(),
+                "physical_execution": False,
+                "mode": "simulation",
+            })
+
+        db.commit()
+
+        return {
+            "hardware_id": pi.hardware_id,
+            "commands": delivered,
+            "mode": "simulation",
+        }
+
+
+@router.post("/simulation/ack")
+def acknowledge_simulation_command(request: CommandAckProof):
+    if request.result != "simulation_completed":
+        raise HTTPException(400, "Unsupported command result")
+
+    with SessionLocal() as db:
+        now = datetime.now(timezone.utc)
+
+        challenge = db.get(
+            PiCloudChallenge, request.challenge_id
+        )
+
+        if (
+            challenge is None
+            or challenge.hardware_id != request.hardware_id
+        ):
+            raise HTTPException(404, "Challenge unavailable")
+
+        if challenge.state != "pending":
+            raise HTTPException(409, "Challenge already used")
+
+        if aware(challenge.expires_at) <= now:
+            raise HTTPException(410, "Challenge expired")
+
+        pi = db.get(
+            PiRegisteredDevice, request.hardware_id
+        )
+
+        if pi is None or pi.status not in {
+            "registered",
+            "registered_awaiting_cloud_auth",
+        }:
+            raise HTTPException(403, "Pi not registered")
+
+        try:
+            key = Ed25519PublicKey.from_public_bytes(
+                decode_b64(pi.public_key_b64, 32)
+            )
+
+            key.verify(
+                decode_b64(request.signature_b64, 64),
+                simulation_ack_message(
+                    challenge.challenge_id,
+                    pi.hardware_id,
+                    challenge.nonce_b64,
+                    request.command_id,
+                    request.result,
+                ),
+            )
+
+        except (InvalidSignature, ValueError, UnicodeError):
+            raise HTTPException(403, "Invalid acknowledgement")
+
+        command = db.get(
+            PiQueuedCommand, request.command_id
+        )
+
+        if (
+            command is None
+            or command.hardware_id != pi.hardware_id
+            or command.command not in {"start", "stop"}
+        ):
+            raise HTTPException(404, "Command unavailable")
+
+        consumed = db.execute(
+            update(PiCloudChallenge)
+            .execution_options(synchronize_session=False)
+            .where(
+                PiCloudChallenge.challenge_id
+                == request.challenge_id,
+                PiCloudChallenge.state == "pending",
+                PiCloudChallenge.expires_at > now,
+            )
+            .values(state="command_acknowledged")
+        )
+
+        if consumed.rowcount != 1:
+            db.rollback()
+            raise HTTPException(409, "Challenge unavailable")
+
+        if command.state == "completed":
+            db.commit()
+            return {
+                "command_id": request.command_id,
+                "state": "completed",
+                "physical_execution": False,
+            }
+
+        completed = db.execute(
+            update(PiQueuedCommand)
+            .execution_options(synchronize_session=False)
+            .where(
+                PiQueuedCommand.command_id
+                == request.command_id,
+                PiQueuedCommand.hardware_id == pi.hardware_id,
+                PiQueuedCommand.state == "delivered",
+                PiQueuedCommand.command.in_(["start", "stop"]),
+            )
+            .values(
+                state="completed",
+                completed_at=now,
+                result_message="Simulation execution confirmed; no physical operation",
+            )
+        )
+
+        if completed.rowcount != 1:
+            db.rollback()
+            raise HTTPException(409, "Command not delivered")
+
+        db.commit()
+
+        return {
+            "command_id": request.command_id,
+            "state": "completed",
+            "physical_execution": False,
+        }

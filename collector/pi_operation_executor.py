@@ -4,12 +4,12 @@ No physical printer communication is permitted.
 """
 
 from .pi_operation_policy import (
-    validate_operation,
+    validate_simulation_operation,
     validate_command_target,
 )
 from .pi_operation_journal import (
     claim_command,
-    record_result,
+    complete_simulation,
     get_command_state,
 )
 
@@ -20,7 +20,7 @@ def simulate_operation(
     db_path,
     environ=None,
 ):
-    operation = validate_operation(
+    operation = validate_simulation_operation(
         command["command"], environ
     )
 
@@ -40,8 +40,8 @@ def simulate_operation(
             "physical_execution": False,
         }
 
-    if not record_result(
-        db_path, command_id, "completed"
+    if not complete_simulation(
+        db_path, command_id
     ):
         raise RuntimeError("Result recording failed")
 

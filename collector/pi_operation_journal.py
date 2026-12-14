@@ -112,3 +112,108 @@ def get_command_state(db_path, command_id):
                 return "unknown"
 
             return row[0] or "claimed"
+
+
+def queue_acknowledgement(db_path, command_id):
+    """Persist an acknowledgement for a completed simulation."""
+
+    if str(UUID(command_id)) != command_id:
+        raise ValueError("Invalid command identifier")
+
+    if get_command_state(db_path, command_id) != "completed":
+        raise ValueError("Command not completed")
+
+    with closing(sqlite3.connect(db_path, timeout=10)) as db:
+        with db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS simulation_acknowledgements (
+                    command_id TEXT PRIMARY KEY,
+                    acknowledged INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+
+            db.execute(
+                "INSERT OR IGNORE INTO simulation_acknowledgements "
+                "(command_id) VALUES (?)",
+                (command_id,),
+            )
+
+
+def pending_acknowledgements(db_path):
+    with closing(sqlite3.connect(db_path, timeout=10)) as db:
+        with db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS simulation_acknowledgements (
+                    command_id TEXT PRIMARY KEY,
+                    acknowledged INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+
+            return [
+                row[0] for row in db.execute(
+                    "SELECT command_id FROM simulation_acknowledgements "
+                    "WHERE acknowledged = 0 ORDER BY rowid"
+                )
+            ]
+
+
+def mark_acknowledged(db_path, command_id):
+    if str(UUID(command_id)) != command_id:
+        raise ValueError("Invalid command identifier")
+
+    with closing(sqlite3.connect(db_path, timeout=10)) as db:
+        with db:
+            db.execute(
+                "UPDATE simulation_acknowledgements "
+                "SET acknowledged = 1 WHERE command_id = ?",
+                (command_id,),
+            )
+
+
+def complete_simulation(db_path, command_id):
+    """Atomically persist completion and pending acknowledgement."""
+
+    if str(UUID(command_id)) != command_id:
+        raise ValueError("Invalid command identifier")
+
+    with closing(sqlite3.connect(db_path, timeout=10)) as db:
+        with db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS operation_results (
+                    command_id TEXT PRIMARY KEY,
+                    state TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL
+                )
+            """)
+
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS simulation_acknowledgements (
+                    command_id TEXT PRIMARY KEY,
+                    acknowledged INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+
+            result = db.execute(
+                """
+                INSERT OR IGNORE INTO operation_results
+                (command_id, state, recorded_at)
+                SELECT command_id, 'completed', ?
+                FROM operation_journal
+                WHERE command_id = ?
+                """,
+                (
+                    datetime.now(timezone.utc).isoformat(),
+                    command_id,
+                ),
+            )
+
+            if result.rowcount != 1:
+                return False
+
+            db.execute(
+                "INSERT INTO simulation_acknowledgements "
+                "(command_id) VALUES (?)",
+                (command_id,),
+            )
+
+            return True

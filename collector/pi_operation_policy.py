@@ -42,3 +42,17 @@ def validate_command_target(command, expected_device_id, now=None):
         raise PermissionError("Command expired")
 
     return True
+
+
+def validate_simulation_operation(command, environ=None):
+    env = os.environ if environ is None else environ
+
+    if command not in ALLOWED_OPERATIONS:
+        raise ValueError("Unsupported simulation operation")
+
+    if env.get(
+        "CARE_INSPECTOR_ENABLE_SIMULATION_COMMANDS", "0"
+    ) != "1":
+        raise PermissionError("Simulation execution disabled")
+
+    return command

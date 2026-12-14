@@ -183,3 +183,36 @@ def classify_ux_operation(operation_status):
         0x0031: "active_unverified",
         0x004B: "fault",
     }.get(operation_status, "unknown")
+
+
+def verify_operation_readiness(status, operation):
+    if operation not in {"start", "stop"}:
+        raise ValueError("Unsupported operation")
+
+    if status.get("model_name") != "UX-D150W":
+        raise PermissionError("Printer model mismatch")
+
+    if status.get("online") is not True:
+        raise PermissionError("Printer offline")
+
+    if status.get("reception_possible") is not True:
+        raise PermissionError("Printer reception unavailable")
+
+    state = status.get("operation_state")
+
+    if state == "fault":
+        raise PermissionError("Printer fault detected")
+
+    if state == "unknown":
+        raise PermissionError("Unknown printer state")
+
+    if status.get("warning_status_raw") != 0x0030:
+        raise PermissionError("Unverified warning status")
+
+    if operation == "start" and state != "stopped":
+        raise PermissionError("Printer is not stopped")
+
+    if operation == "stop" and state == "stopped":
+        return "already_stopped"
+
+    return "requires_commissioning"

@@ -76,6 +76,8 @@ async def monitor_one_printer(
     """
     if not 1 <= interval_seconds <= 3600 or not 1 <= retry_seconds <= 3600:
         raise ValueError("Invalid collection/retry interval")
+    retry_delay = retry_seconds
+    max_retry_delay = max(60, retry_seconds)
     while not should_stop():
         driver = build_driver(target, printer_id=printer_id)
         try:
@@ -92,6 +94,7 @@ async def monitor_one_printer(
                 result = await asyncio.to_thread(send, backend_url, reading)
                 if result.get("status") != "stored" or result.get("device_id") != printer_id:
                     raise PermissionError("Cloud did not acknowledge the expected printer")
+                retry_delay = retry_seconds
                 if not should_stop() and os.environ.get(
                     "CARE_INSPECTOR_ENABLE_COMMAND_POLLING", "0"
                 ) == "1":
@@ -113,7 +116,8 @@ async def monitor_one_printer(
             await driver.disconnect()
 
         if not should_stop():
-            await sleep(retry_seconds)
+            await sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, max_retry_delay)
 
 
 async def run_service(environ=None, *, get_target=get_single_target,

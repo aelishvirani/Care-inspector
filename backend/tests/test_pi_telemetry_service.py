@@ -332,5 +332,90 @@ class PiTelemetryServiceTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_progressive_reconnection_backoff(self):
+        async def scenario():
+            stop = False
+            waits = []
+
+            driver = Mock()
+            driver.connect = AsyncMock(return_value=False)
+            driver.disconnect = AsyncMock()
+
+            async def sleep(seconds):
+                nonlocal stop
+                waits.append(seconds)
+                self.assertEqual(
+                    driver.disconnect.await_count,
+                    len(waits),
+                )
+                if len(waits) == 6:
+                    stop = True
+
+            await monitor_one_printer(
+                "https://example.invalid",
+                self.target,
+                self.printer_id,
+                build_driver=lambda *args, **kwargs: driver,
+                should_stop=lambda: stop,
+                sleep=sleep,
+            )
+
+            self.assertEqual(waits, [5, 10, 20, 40, 60, 60])
+            self.assertEqual(driver.connect.await_count, 6)
+            self.assertEqual(driver.disconnect.await_count, 6)
+
+        asyncio.run(scenario())
+
+
+    def test_backoff_resets_after_successful_telemetry(self):
+        async def scenario():
+            stop = False
+            waits = []
+
+            driver = Mock()
+            driver.connect = AsyncMock(
+                side_effect=[False, False, True]
+            )
+            driver.disconnect = AsyncMock()
+            driver.read_measurement = AsyncMock(
+                side_effect=[
+                    self.reading,
+                    ConnectionError("Printer unavailable"),
+                ]
+            )
+
+            def send(url, reading):
+                return {
+                    "status": "stored",
+                    "device_id": self.printer_id,
+                }
+
+            async def sleep(seconds):
+                nonlocal stop
+                waits.append(seconds)
+                if len(waits) == 4:
+                    stop = True
+
+            with patch.dict(
+                "os.environ",
+                {"CARE_INSPECTOR_ENABLE_COMMAND_POLLING": "0"},
+            ):
+                await monitor_one_printer(
+                    "https://example.invalid",
+                    self.target,
+                    self.printer_id,
+                    build_driver=lambda *args, **kwargs: driver,
+                    send=send,
+                    interval_seconds=60,
+                    should_stop=lambda: stop,
+                    sleep=sleep,
+                )
+
+            self.assertEqual(waits, [5, 10, 60, 5])
+            self.assertEqual(driver.disconnect.await_count, 3)
+
+        asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -78,3 +78,98 @@ def run_once(
     raise PermissionError(
         "Physical printer execution not commissioned"
     )
+
+
+async def verify_printer_for_command(
+    backend_url,
+    expected_device_id,
+    environ=None,
+):
+    """Verify physical printer identity and communication readiness.
+
+    Reference: Hitachi LAN Communication TUP-I,
+    Fifth Edition, UX Input Registers, page 71.
+    """
+    import asyncio
+
+    from .pi_telemetry_service import (
+        get_single_target,
+        identify_single_printer,
+    )
+    from .pi_driver_registry import build_pi_driver
+    from .printers.hitachi_modbus import HitachiModbusPrinter
+
+    target = await asyncio.to_thread(
+        get_single_target, backend_url, environ
+    )
+
+    actual_device_id = await asyncio.to_thread(
+        identify_single_printer, target
+    )
+
+    if actual_device_id != expected_device_id:
+        raise PermissionError("Physical printer identity mismatch")
+
+    driver = build_pi_driver(
+        target, printer_id=actual_device_id
+    )
+
+    if type(driver) is not HitachiModbusPrinter:
+        raise PermissionError("Unsupported physical printer driver")
+
+    try:
+        if await driver.connect() is not True:
+            raise ConnectionError("Physical printer unavailable")
+
+        identity = await driver.read_identity()
+
+        if identity.get("model_name", "").strip() != "UX-D150W":
+            raise PermissionError("Unverified printer model")
+
+        connection, reception, operation, warning = (
+            await driver._read_input_registers(0x0000, 4)
+        )
+
+        return {
+            "device_id": actual_device_id,
+            "model_name": identity["model_name"],
+            "serial_number": identity["serial_number"],
+            "online": connection == 0x0031,
+            "reception_possible": reception == 0x0031,
+            "operation_status_raw": operation,
+            "warning_status_raw": warning,
+            "physical_execution": False,
+        }
+
+    finally:
+        await driver.disconnect()
+
+
+def validate_physical_request(
+    command,
+    expected_device_id,
+    environ=None,
+):
+    if command.get("mode") != "physical":
+        raise PermissionError("Invalid physical command mode")
+
+    if command.get("physical_execution") is not False:
+        raise PermissionError("Unexpected execution flag")
+
+    operations = {
+        "physical_start": "start",
+        "physical_stop": "stop",
+    }
+
+    operation = operations.get(command.get("command"))
+
+    if operation is None:
+        raise ValueError("Unsupported physical command")
+
+    validate_command_target(
+        command, expected_device_id
+    )
+
+    validate_operation(operation, environ)
+
+    return operation

@@ -77,6 +77,7 @@ class HitachiModbusPrinter(PrinterDriver):
             host=self.host,
             port=self.port,
             timeout=5,
+            retries=0,
         )
 
     async def connect(self) -> bool:

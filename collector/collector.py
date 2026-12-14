@@ -248,6 +248,14 @@ async def handle_control_commands(
     printer,
     printer_lock: asyncio.Lock,
 ):
+    from .printers.simulator import SimulatorPrinter
+
+    if type(printer) is not SimulatorPrinter:
+        logging.warning(
+            "Legacy control disabled for physical printers"
+        )
+        return
+
     while True:
         try:
             async with websockets.connect(

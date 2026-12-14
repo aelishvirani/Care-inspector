@@ -94,3 +94,52 @@ def simulation_ack_message(
         + b"\x00"
         + result.encode("ascii")
     )
+
+
+PHYSICAL_FETCH_DOMAIN = b"care-inspector-pi-physical-fetch-v1\x00"
+PHYSICAL_ACK_DOMAIN = b"care-inspector-pi-physical-ack-v1\x00"
+
+
+def physical_fetch_message(
+    challenge_id,
+    hardware_id,
+    nonce_b64,
+):
+    return PHYSICAL_FETCH_DOMAIN + cloud_message(
+        challenge_id,
+        hardware_id,
+        nonce_b64,
+    )
+
+
+def physical_ack_message(
+    challenge_id,
+    hardware_id,
+    nonce_b64,
+    command_id,
+    result,
+):
+    from uuid import UUID
+
+    if str(UUID(command_id)) != command_id:
+        raise ValueError("Invalid command identifier")
+
+    if result not in {
+        "physical_completed",
+        "physical_failed",
+        "physical_uncertain",
+    }:
+        raise ValueError("Unsupported physical command result")
+
+    return (
+        PHYSICAL_ACK_DOMAIN
+        + cloud_message(
+            challenge_id,
+            hardware_id,
+            nonce_b64,
+        )
+        + b"\x00"
+        + command_id.encode("ascii")
+        + b"\x00"
+        + result.encode("ascii")
+    )

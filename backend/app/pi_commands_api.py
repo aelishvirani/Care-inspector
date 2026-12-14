@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
+import os
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
@@ -44,6 +45,27 @@ def queue_simulation(
     return _queue_command(device_id, user, operation)
 
 
+@router.post("/{device_id}/physical/{operation}", status_code=201)
+def queue_physical_operation(
+    device_id: str,
+    operation: str,
+    user: User = Depends(get_current_user),
+):
+    require_technician(user)
+
+    if operation not in {"start", "stop"}:
+        raise HTTPException(400, "Unsupported physical operation")
+
+    if os.environ.get(
+        "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_QUEUE", "0"
+    ) != "1":
+        raise HTTPException(403, "Physical command queue disabled")
+
+    return _queue_command(
+        device_id, user, "physical_" + operation
+    )
+
+
 def _queue_command(device_id, user, operation):
     require_technician(user)
 
@@ -62,7 +84,9 @@ def _queue_command(device_id, user, operation):
         ):
             raise HTTPException(403, "Printer access denied")
 
-        if not device.online and operation == "dry_run":
+        if not device.online and operation in {
+            "dry_run", "physical_start", "physical_stop"
+        }:
             raise HTTPException(409, "Printer is offline")
 
         link = db.get(PrinterDiscoveryLink, device_id)
@@ -115,7 +139,13 @@ def _queue_command(device_id, user, operation):
             "device_id": command.device_id,
             "command": command.command,
             "state": command.state,
-            "mode": "dry_run" if operation == "dry_run" else "simulation",
+            "mode": (
+                "physical" if operation in {
+                    "physical_start", "physical_stop"
+                }
+                else "dry_run" if operation == "dry_run"
+                else "simulation"
+            ),
             "transmitted": False,
             "physical_execution": False,
         }
@@ -171,8 +201,10 @@ def get_command_status(
             "device_id": command.device_id,
             "command": command.command,
             "mode": (
-                "dry_run"
-                if command.command == "dry_run"
+                "physical" if command.command in {
+                    "physical_start", "physical_stop"
+                }
+                else "dry_run" if command.command == "dry_run"
                 else "simulation"
             ),
             "state": state,

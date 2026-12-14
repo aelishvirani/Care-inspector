@@ -532,3 +532,62 @@ class PiOperationQueueTests(PiCommandApiTests):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["state"], "expired")
+
+
+    def queue_physical(self, operation):
+        return self.client.post(
+            f"/api/secure/pi-commands/"
+            f"{self.device_id}/physical/{operation}"
+        )
+
+    def test_physical_queue_disabled(self):
+        with patch.dict("os.environ", {
+            "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_QUEUE": "0"
+        }):
+            response = self.queue_physical("start")
+            self.assertEqual(response.status_code, 403)
+
+    def test_physical_customer_denied(self):
+        self.user.role = "CUSTOMER"
+
+        with patch.dict("os.environ", {
+            "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_QUEUE": "1"
+        }):
+            response = self.queue_physical("start")
+            self.assertEqual(response.status_code, 403)
+
+    def test_physical_offline_printer_rejected(self):
+        with self.session() as db:
+            db.get(Device, self.device_id).online = False
+            db.commit()
+
+        with patch.dict("os.environ", {
+            "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_QUEUE": "1"
+        }):
+            response = self.queue_physical("start")
+            self.assertEqual(response.status_code, 409)
+
+    def test_physical_queue_isolated(self):
+        with patch.dict("os.environ", {
+            "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_QUEUE": "1"
+        }):
+            response = self.queue_physical("start")
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["mode"], "physical")
+        self.assertEqual(response.json()["command"], "physical_start")
+        self.assertFalse(response.json()["physical_execution"])
+
+        self.assertEqual(self.fetch().json()["commands"], [])
+        self.assertEqual(
+            self.fetch_simulation().json()["commands"], []
+        )
+
+    def test_physical_other_customer_denied(self):
+        self.user.customer_id = 99
+
+        with patch.dict("os.environ", {
+            "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_QUEUE": "1"
+        }):
+            response = self.queue_physical("stop")
+            self.assertEqual(response.status_code, 403)

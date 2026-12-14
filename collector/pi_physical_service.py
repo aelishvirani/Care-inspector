@@ -137,6 +137,7 @@ async def verify_printer_for_command(
             "online": connection == 0x0031,
             "reception_possible": reception == 0x0031,
             "operation_status_raw": operation,
+            "operation_state": classify_ux_operation(operation),
             "warning_status_raw": warning,
             "physical_execution": False,
         }
@@ -173,3 +174,12 @@ def validate_physical_request(
     validate_operation(operation, environ)
 
     return operation
+
+
+def classify_ux_operation(operation_status):
+    """Conservative interpretation of observed UX-D150W states."""
+    return {
+        0x0030: "stopped",
+        0x0031: "active_unverified",
+        0x004B: "fault",
+    }.get(operation_status, "unknown")

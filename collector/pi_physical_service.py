@@ -73,8 +73,37 @@ def run_once(
             db_path, command_id
         )
 
-    # Do not retrieve executable commands until the
-    # local printer safety interface is commissioned.
+    import asyncio
+
+    status = asyncio.run(
+        verify_printer_for_command(
+            backend_url,
+            device_id,
+            env,
+        )
+    )
+
+    LOG.info(
+        "Printer verified: %s, serial=%s, state=%s",
+        status["model_name"],
+        status["serial_number"],
+        status["operation_state"],
+    )
+
+    if not status["online"]:
+        raise PermissionError("Printer offline")
+
+    if not status["reception_possible"]:
+        raise PermissionError("Printer reception unavailable")
+
+    if status["operation_state"] not in {
+        "stopped", "active_unverified"
+    }:
+        raise PermissionError("Unsafe or unknown printer state")
+
+    if status["warning_status_raw"] != 0x0030:
+        raise PermissionError("Unverified printer warning")
+
     raise PermissionError(
         "Physical printer execution not commissioned"
     )

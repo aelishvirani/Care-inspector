@@ -5,6 +5,8 @@ import {
 
 import {
   sendPrinterCommand,
+  sendPhysicalPrinterCommand,
+  waitForPhysicalCommand,
 } from '../../services/printerService'
 
 import {
@@ -134,11 +136,36 @@ export default function PrinterControlButtons({
     setError('')
 
     try {
-      const result =
-        await sendPrinterCommand(
+      const simulated = printer.source === 'simulator'
+
+      const result = simulated
+        ? await sendPrinterCommand(printer.device_id, command)
+        : await sendPhysicalPrinterCommand(printer.device_id, command)
+
+      if (!simulated) {
+        setTestResult('Command queued. Awaiting Raspberry Pi.')
+
+        const outcome = await waitForPhysicalCommand(
           printer.device_id,
-          command
+          result.command_id,
+          update => {
+            setTestResult(
+              'Command status: ' + update.state
+            )
+          }
         )
+
+        setTestResult('Command status: ' + outcome.state)
+
+        if (
+          outcome.state !== 'completed'
+          || outcome.physical_execution !== true
+        ) {
+          setError(
+            'Physical operation not verified. Do not retry blindly.'
+          )
+        }
+      }
 
       if (result.status) {
         setCommandStatus(

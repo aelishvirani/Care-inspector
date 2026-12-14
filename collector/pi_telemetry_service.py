@@ -78,46 +78,58 @@ async def monitor_one_printer(
         raise ValueError("Invalid collection/retry interval")
     retry_delay = retry_seconds
     max_retry_delay = max(60, retry_seconds)
-    while not should_stop():
-        driver = build_driver(target, printer_id=printer_id)
-        try:
-            # Driver contract permits None on successful connection.
-            # An explicit False indicates connection failure.
-            if await driver.connect() is False:
-                raise ConnectionError("Printer unavailable")
-            while not should_stop():
-                reading = await driver.read_measurement()
-                if reading.get("device_id") != printer_id:
-                    raise ValueError("Driver returned unexpected printer identity")
-                # Signed client strips vendor-only fields and transmits only
-                # the common telemetry schema. Do blocking HTTPS off event loop.
-                result = await asyncio.to_thread(send, backend_url, reading)
-                if result.get("status") != "stored" or result.get("device_id") != printer_id:
-                    raise PermissionError("Cloud did not acknowledge the expected printer")
-                retry_delay = retry_seconds
-                if not should_stop() and os.environ.get(
-                    "CARE_INSPECTOR_ENABLE_COMMAND_POLLING", "0"
-                ) == "1":
-                    await asyncio.to_thread(fetch_once)
 
-                if not should_stop():
-                    await sleep(interval_seconds)
+    while not should_stop():
+        try:
+            driver = build_driver(target, printer_id=printer_id)
+
+            try:
+                if await driver.connect() is False:
+                    raise ConnectionError("Printer unavailable")
+
+                reading = await driver.read_measurement()
+            finally:
+                await driver.disconnect()
+
+            if reading.get("device_id") != printer_id:
+                raise ValueError("Driver returned unexpected printer identity")
+
+            if should_stop():
+                break
+
+            result = await asyncio.to_thread(send, backend_url, reading)
+
+            if result.get("status") != "stored" or result.get("device_id") != printer_id:
+                raise PermissionError("Cloud did not acknowledge the expected printer")
+
+            retry_delay = retry_seconds
+
+            if not should_stop() and os.environ.get(
+                "CARE_INSPECTOR_ENABLE_COMMAND_POLLING", "0"
+            ) == "1":
+                await asyncio.to_thread(fetch_once)
+
+            if not should_stop():
+                await sleep(interval_seconds)
+
         except asyncio.CancelledError:
             raise
+
         except (PermissionError, FileNotFoundError, ValueError):
-            # Never retry a broken identity, bad configuration, or denied access.
             raise
+
         except (
             ConnectionError, TimeoutError, OSError,
             RuntimeError, ModbusIOException, ConnectionException,
         ) as exc:
-            LOG.warning("Pi telemetry interrupted: %s", type(exc).__name__)
-        finally:
-            await driver.disconnect()
+            LOG.warning(
+                "Pi telemetry interrupted: %s",
+                type(exc).__name__,
+            )
 
-        if not should_stop():
-            await sleep(retry_delay)
-            retry_delay = min(retry_delay * 2, max_retry_delay)
+            if not should_stop():
+                await sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, max_retry_delay)
 
 
 async def run_service(environ=None, *, get_target=get_single_target,

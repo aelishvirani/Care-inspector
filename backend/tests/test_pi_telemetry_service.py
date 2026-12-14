@@ -374,7 +374,7 @@ class PiTelemetryServiceTests(unittest.TestCase):
 
             driver = Mock()
             driver.connect = AsyncMock(
-                side_effect=[False, False, True]
+                side_effect=[False, False, True, True]
             )
             driver.disconnect = AsyncMock()
             driver.read_measurement = AsyncMock(
@@ -412,7 +412,56 @@ class PiTelemetryServiceTests(unittest.TestCase):
                 )
 
             self.assertEqual(waits, [5, 10, 60, 5])
-            self.assertEqual(driver.disconnect.await_count, 3)
+            self.assertEqual(driver.disconnect.await_count, 4)
+
+        asyncio.run(scenario())
+
+
+    def test_modbus_disconnects_before_cloud_transmission(self):
+        async def scenario():
+            stop = False
+            events = []
+
+            driver = Mock()
+
+            async def connect():
+                events.append("connect")
+                return True
+
+            async def read():
+                events.append("read")
+                return self.reading
+
+            async def disconnect():
+                events.append("disconnect")
+
+            driver.connect = AsyncMock(side_effect=connect)
+            driver.read_measurement = AsyncMock(side_effect=read)
+            driver.disconnect = AsyncMock(side_effect=disconnect)
+
+            def send(url, reading):
+                nonlocal stop
+                driver.disconnect.assert_awaited_once()
+                events.append("https")
+                stop = True
+                return {
+                    "status": "stored",
+                    "device_id": self.printer_id,
+                }
+
+            await monitor_one_printer(
+                "https://example.invalid",
+                self.target,
+                self.printer_id,
+                build_driver=lambda *args, **kwargs: driver,
+                send=send,
+                should_stop=lambda: stop,
+            )
+
+            self.assertEqual(
+                events,
+                ["connect", "read", "disconnect", "https"],
+            )
 
         asyncio.run(scenario())
 

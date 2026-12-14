@@ -110,6 +110,12 @@ class HitachiModbusPrinter(PrinterDriver):
                 f"Modbus error at 0x{address:04X}: {response}"
             )
 
+        if len(response.registers) != count:
+            raise RuntimeError(
+                f"Incomplete Modbus response at 0x{address:04X}: "
+                f"expected {count}, received {len(response.registers)}"
+            )
+
         await asyncio.sleep(0.2)
 
         return response.registers
@@ -214,20 +220,17 @@ class HitachiModbusPrinter(PrinterDriver):
         }
 
     async def read_identity(self) -> dict[str, Any]:
-        model_regs = await self._read_input_registers(
+        identity_regs = await self._read_input_registers(
             self.REG_MODEL_NAME,
-            self.MODEL_NAME_WORDS,
+            28,
         )
 
-        serial_regs = await self._read_input_registers(
-            self.REG_SERIAL_NUMBER,
-            self.SERIAL_NUMBER_WORDS,
-        )
+        if len(identity_regs) != 28:
+            raise RuntimeError("Incomplete Modbus identity response")
 
-        ink_regs = await self._read_input_registers(
-            self.REG_INK_NAME,
-            self.INK_NAME_WORDS,
-        )
+        model_regs = identity_regs[0:16]
+        serial_regs = identity_regs[16:18]
+        ink_regs = identity_regs[18:28]
 
         return {
             "model_name": self._decode_chars(
@@ -248,73 +251,25 @@ class HitachiModbusPrinter(PrinterDriver):
     async def read_operation_data(
         self,
     ) -> dict[str, Any]:
-        ink_operating_time = (
-            await self._read_input_registers(
-                self.REG_INK_OPERATING_TIME
-            )
-        )[0]
-
-        ink_alarm_time = (
-            await self._read_input_registers(
-                self.REG_INK_ALARM_TIME
-            )
-        )[0]
-
-        print_count_regs = (
-            await self._read_input_registers(
-                self.REG_PRINT_COUNT,
-                self.PRINT_COUNT_WORDS,
-            )
+        registers = await self._read_input_registers(
+            self.REG_INK_OPERATING_TIME,
+            13,
         )
 
-        cumulative_operation_regs = (
-            await self._read_input_registers(
-                self.REG_CUMULATIVE_OPERATION_TIME,
-                self.CUMULATIVE_OPERATION_TIME_WORDS,
-            )
-        )
+        if len(registers) != 13:
+            raise RuntimeError("Incomplete Modbus operation data response")
 
-        ink_type = (
-            await self._read_input_registers(
-                self.REG_INK_TYPE
-            )
-        )[0]
-
-        viscosity = (
-            await self._read_input_registers(
-                self.REG_INK_VISCOSITY
-            )
-        )[0]
-
-        pressure_raw = (
-            await self._read_input_registers(
-                self.REG_INK_PRESSURE
-            )
-        )[0]
-
-        temperature_raw = (
-            await self._read_input_registers(
-                self.REG_AMBIENT_TEMPERATURE
-            )
-        )[0]
-
-        deflection_raw = (
-            await self._read_input_registers(
-                self.REG_DEFLECTION_VOLTAGE
-            )
-        )[0]
-
-        excitation_vref = (
-            await self._read_input_registers(
-                self.REG_EXCITATION_VREF
-            )
-        )[0]
-
-        excitation_frequency_raw = (
-            await self._read_input_registers(
-                self.REG_EXCITATION_FREQUENCY
-            )
-        )[0]
+        ink_operating_time = registers[0]
+        ink_alarm_time = registers[1]
+        print_count_regs = registers[2:4]
+        cumulative_operation_regs = registers[4:6]
+        ink_type = registers[6]
+        viscosity = registers[7]
+        pressure_raw = registers[8]
+        temperature_raw = registers[9]
+        deflection_raw = registers[10]
+        excitation_vref = registers[11]
+        excitation_frequency_raw = registers[12]
 
         return {
             "ink_operating_time_hours":
@@ -378,29 +333,11 @@ class HitachiModbusPrinter(PrinterDriver):
     async def read_raw_status(
         self,
     ) -> dict[str, Any]:
-        connection = (
-            await self._read_input_registers(
-                self.REG_CONNECTION_STATUS
-            )
-        )[0]
+        status_regs = await self._read_input_registers(
+            self.REG_CONNECTION_STATUS, 4
+        )
 
-        receive = (
-            await self._read_input_registers(
-                self.REG_RECEIVE_STATUS
-            )
-        )[0]
-
-        operation = (
-            await self._read_input_registers(
-                self.REG_OPERATION_STATUS
-            )
-        )[0]
-
-        warning = (
-            await self._read_input_registers(
-                self.REG_WARNING_STATUS
-            )
-        )[0]
+        connection, receive, operation, warning = status_regs
 
         operation_detail = (
             await self._read_input_registers(
@@ -408,17 +345,11 @@ class HitachiModbusPrinter(PrinterDriver):
             )
         )[0]
 
-        ink_remaining_raw = (
-            await self._read_input_registers(
-                self.REG_INK_REMAINING
-            )
-        )[0]
+        levels = await self._read_input_registers(
+            self.REG_INK_REMAINING, 2
+        )
 
-        makeup_remaining_raw = (
-            await self._read_input_registers(
-                self.REG_MAKEUP_REMAINING
-            )
-        )[0]
+        ink_remaining_raw, makeup_remaining_raw = levels
 
         identity = await self.read_identity()
 

@@ -69,8 +69,17 @@ def run_once(
                 post=post,
             )
 
-        mark_physical_acknowledged(
+        if not mark_physical_acknowledged(
             db_path, command_id
+        ):
+            raise RuntimeError(
+                "Could not persist physical acknowledgement"
+            )
+
+        LOG.info(
+            "Physical acknowledgement recovered: %s (%s)",
+            command_id,
+            result,
         )
 
     import asyncio

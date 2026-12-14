@@ -217,3 +217,87 @@ def complete_simulation(db_path, command_id):
             )
 
             return True
+
+
+def complete_physical_operation(db_path, command_id, state):
+    """Atomically persist an outcome and pending physical acknowledgement."""
+
+    if str(UUID(command_id)) != command_id:
+        raise ValueError("Invalid command identifier")
+
+    if state not in {"completed", "failed", "uncertain"}:
+        raise ValueError("Invalid physical operation state")
+
+    with closing(sqlite3.connect(db_path, timeout=10)) as db:
+        with db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS operation_results (
+                    command_id TEXT PRIMARY KEY,
+                    state TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL
+                )
+            """)
+
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS physical_acknowledgements (
+                    command_id TEXT PRIMARY KEY,
+                    result TEXT NOT NULL,
+                    acknowledged INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+
+            result = db.execute("""
+                INSERT OR IGNORE INTO operation_results
+                (command_id, state, recorded_at)
+                SELECT command_id, ?, ?
+                FROM operation_journal
+                WHERE command_id = ?
+            """, (
+                state,
+                datetime.now(timezone.utc).isoformat(),
+                command_id,
+            ))
+
+            if result.rowcount != 1:
+                return False
+
+            db.execute("""
+                INSERT INTO physical_acknowledgements
+                (command_id, result) VALUES (?, ?)
+            """, (command_id, "physical_" + state))
+
+            return True
+
+
+def pending_physical_acknowledgements(db_path):
+    with closing(sqlite3.connect(db_path, timeout=10)) as db:
+        with db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS physical_acknowledgements (
+                    command_id TEXT PRIMARY KEY,
+                    result TEXT NOT NULL,
+                    acknowledged INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+
+            return db.execute("""
+                SELECT command_id, result
+                FROM physical_acknowledgements
+                WHERE acknowledged = 0
+                ORDER BY rowid
+            """).fetchall()
+
+
+def mark_physical_acknowledged(db_path, command_id):
+    if str(UUID(command_id)) != command_id:
+        raise ValueError("Invalid command identifier")
+
+    with closing(sqlite3.connect(db_path, timeout=10)) as db:
+        with db:
+            result = db.execute("""
+                UPDATE physical_acknowledgements
+                SET acknowledged = 1
+                WHERE command_id = ?
+            """, (command_id,))
+
+            return result.rowcount == 1

@@ -591,3 +591,180 @@ class PiOperationQueueTests(PiCommandApiTests):
         }):
             response = self.queue_physical("stop")
             self.assertEqual(response.status_code, 403)
+
+
+    def enable_physical_test_delivery(self):
+        env = patch.dict("os.environ", {
+            "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_QUEUE": "1",
+            "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_DELIVERY": "1",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def physical_test_post(self, backend_url, route, payload):
+        if route == "/api/pi-auth/challenge":
+            cid, nonce = self.challenge()
+            return {
+                "challenge_id": cid,
+                "nonce_b64": nonce,
+            }
+
+        response = self.client.post(route, json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def physical_client_fetch(self):
+        from collector.pi_command_client import (
+            fetch_physical_commands,
+        )
+
+        return fetch_physical_commands(
+            "https://test.invalid",
+            self.hardware_id,
+            self.key,
+            post=self.physical_test_post,
+        )
+
+    def physical_client_ack(self, command_id, result):
+        from collector.pi_command_client import (
+            acknowledge_physical_command,
+        )
+
+        return acknowledge_physical_command(
+            "https://test.invalid",
+            self.hardware_id,
+            self.key,
+            command_id,
+            result,
+            post=self.physical_test_post,
+        )
+
+    def test_physical_delivery_disabled(self):
+        with patch.dict("os.environ", {
+            "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_DELIVERY": "0"
+        }):
+            response = self.client.post(
+                "/api/pi-commands/physical/fetch",
+                json={
+                    "hardware_id": self.hardware_id,
+                    "challenge_id": str(uuid4()),
+                    "signature_b64": "A" * 88,
+                },
+            )
+            self.assertEqual(response.status_code, 503)
+
+    def test_physical_client_delivery(self):
+        self.enable_physical_test_delivery()
+
+        queued = self.queue_physical("start")
+        self.assertEqual(queued.status_code, 201)
+
+        commands = self.physical_client_fetch()
+
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(
+            commands[0]["command_id"],
+            queued.json()["command_id"],
+        )
+        self.assertEqual(
+            commands[0]["command"], "physical_start"
+        )
+        self.assertEqual(commands[0]["mode"], "physical")
+        self.assertFalse(commands[0]["physical_execution"])
+
+    def test_physical_duplicate_delivery(self):
+        self.enable_physical_test_delivery()
+
+        self.queue_physical("start")
+        self.assertEqual(len(self.physical_client_fetch()), 1)
+        self.assertEqual(self.physical_client_fetch(), [])
+
+    def test_physical_unresolved_command_blocks_next(self):
+        self.enable_physical_test_delivery()
+
+        self.queue_physical("start")
+        self.assertEqual(len(self.physical_client_fetch()), 1)
+
+        self.queue_physical("stop")
+        self.assertEqual(self.physical_client_fetch(), [])
+
+    def test_physical_expired_command(self):
+        self.enable_physical_test_delivery()
+
+        command_id = self.queue_physical(
+            "start"
+        ).json()["command_id"]
+
+        with self.session() as db:
+            command = db.get(PiQueuedCommand, command_id)
+            command.expires_at = (
+                datetime.now(timezone.utc)
+                - timedelta(seconds=1)
+            )
+            db.commit()
+
+        self.assertEqual(self.physical_client_fetch(), [])
+
+    def test_physical_wrong_signature(self):
+        self.enable_physical_test_delivery()
+
+        cid, nonce = self.challenge()
+
+        signature = self.key.sign(
+            command_fetch_message(
+                cid, self.hardware_id, nonce
+            )
+        )
+
+        response = self.client.post(
+            "/api/pi-commands/physical/fetch",
+            json={
+                "hardware_id": self.hardware_id,
+                "challenge_id": cid,
+                "signature_b64": base64.b64encode(
+                    signature
+                ).decode(),
+            },
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_physical_acknowledgement_outcomes(self):
+        self.enable_physical_test_delivery()
+
+        for state in ("completed", "failed", "uncertain"):
+            command_id = self.queue_physical(
+                "start"
+            ).json()["command_id"]
+
+            self.assertEqual(
+                len(self.physical_client_fetch()), 1
+            )
+
+            result = "physical_" + state
+
+            response = self.physical_client_ack(
+                command_id, result
+            )
+
+            self.assertEqual(response["state"], state)
+
+            duplicate = self.physical_client_ack(
+                command_id, result
+            )
+
+            self.assertEqual(duplicate["state"], state)
+
+            with self.session() as db:
+                command = db.get(
+                    PiQueuedCommand, command_id
+                )
+                self.assertEqual(command.state, state)
+
+    def test_physical_fetch_isolated_from_other_modes(self):
+        self.enable_physical_test_delivery()
+
+        self.queue()
+        self.queue_operation("start")
+
+        self.assertEqual(self.physical_client_fetch(), [])

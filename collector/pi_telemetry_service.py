@@ -109,10 +109,11 @@ async def monitor_one_printer(
             RuntimeError, ModbusIOException, ConnectionException,
         ) as exc:
             LOG.warning("Pi telemetry interrupted: %s", type(exc).__name__)
-            if not should_stop():
-                await sleep(retry_seconds)
         finally:
             await driver.disconnect()
+
+        if not should_stop():
+            await sleep(retry_seconds)
 
 
 async def run_service(environ=None, *, get_target=get_single_target,

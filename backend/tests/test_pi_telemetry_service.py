@@ -109,6 +109,7 @@ class PiTelemetryServiceTests(unittest.TestCase):
             drivers = iter([first, second])
             waits = []
             async def sleep(seconds):
+                first.disconnect.assert_awaited_once()
                 waits.append(seconds)
             def send(url, reading):
                 nonlocal stop
@@ -295,7 +296,10 @@ class PiTelemetryServiceTests(unittest.TestCase):
             second.disconnect = AsyncMock()
 
             drivers = Mock(side_effect=[first, second])
-            sleep = AsyncMock()
+            async def verify_cleanup(seconds):
+                first.disconnect.assert_awaited_once()
+
+            sleep = AsyncMock(side_effect=verify_cleanup)
             sent = []
 
             def send(url, reading):

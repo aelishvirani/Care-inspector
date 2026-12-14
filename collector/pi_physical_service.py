@@ -82,40 +82,82 @@ def run_once(
             result,
         )
 
+    # Physical delivery is disabled unless explicitly enabled.
+    if env.get(
+        "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_DELIVERY", "0"
+    ) != "1":
+        raise PermissionError("Physical command delivery disabled")
+
     import asyncio
 
-    status = asyncio.run(
-        verify_printer_for_command(
-            backend_url,
-            device_id,
-            env,
-        )
-    )
+    with transaction(env) as post:
+        commands = fetch(backend_url, post=post)
 
-    LOG.info(
-        "Printer verified: %s, serial=%s, state=%s",
-        status["model_name"],
-        status["serial_number"],
-        status["operation_state"],
-    )
+    results = []
 
-    if not status["online"]:
-        raise PermissionError("Printer offline")
+    for command in commands:
+        command_id = command["command_id"]
 
-    if not status["reception_possible"]:
-        raise PermissionError("Printer reception unavailable")
+        if not claim_command(db_path, command_id):
+            LOG.warning(
+                "Duplicate physical command blocked: %s",
+                command_id,
+            )
+            continue
 
-    if status["operation_state"] not in {
-        "stopped", "active_unverified"
-    }:
-        raise PermissionError("Unsafe or unknown printer state")
+        try:
+            operation = validate_physical_request(
+                command, device_id, env
+            )
 
-    if status["warning_status_raw"] != 0x0030:
-        raise PermissionError("Unverified printer warning")
+            status = asyncio.run(
+                verify_printer_for_command(
+                    backend_url, device_id, env
+                )
+            )
 
-    raise PermissionError(
-        "Physical printer execution not commissioned"
-    )
+            readiness = verify_operation_readiness(
+                status, operation
+            )
+
+            LOG.info(
+                "Command %s readiness: %s",
+                command_id, readiness,
+            )
+
+            # No physical writes before commissioning.
+            raise PermissionError(
+                "Physical execution not commissioned"
+            )
+
+        except Exception as exc:
+            LOG.warning(
+                "Physical command rejected: %s: %s",
+                command_id, exc,
+            )
+
+        if not complete_physical_operation(
+            db_path, command_id, "failed"
+        ):
+            raise RuntimeError("Result persistence failed")
+
+        results.append({
+            "command_id": command_id,
+            "state": "failed",
+            "physical_execution": False,
+        })
+
+    for command_id, result in pending_physical_acknowledgements(db_path):
+        with transaction(env) as post:
+            acknowledge(
+                backend_url, command_id, result, post=post
+            )
+
+        if not mark_physical_acknowledged(db_path, command_id):
+            raise RuntimeError("Acknowledgement persistence failed")
+
+    return results
+
 
 
 async def verify_printer_for_command(

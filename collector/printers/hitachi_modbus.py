@@ -10,6 +10,14 @@ from pymodbus.client import AsyncModbusTcpClient
 from .base import PrinterDriver
 
 
+class RemoteOperationNotSent(RuntimeError):
+    """The remote-operation write was definitely not transmitted."""
+
+
+class RemoteOperationRefused(RuntimeError):
+    """The printer answered the write with a Modbus exception response."""
+
+
 class HitachiModbusPrinter(PrinterDriver):
     """
     Hitachi UX2 Modbus TCP driver.
@@ -416,7 +424,7 @@ class HitachiModbusPrinter(PrinterDriver):
         if self._connection_status(
             connection
         ) != "online":
-            raise RuntimeError(
+            raise RemoteOperationNotSent(
                 "Hitachi printer is offline; "
                 "remote operation is not allowed"
             )
@@ -429,7 +437,7 @@ class HitachiModbusPrinter(PrinterDriver):
         elif "device_id" in parameters:
             id_argument = {"device_id": self.device_id}
         else:
-            raise RuntimeError(
+            raise RemoteOperationNotSent(
                 "Unsupported PyModbus write interface"
             )
 
@@ -440,7 +448,7 @@ class HitachiModbusPrinter(PrinterDriver):
         )
 
         if response.isError():
-            raise RuntimeError(
+            raise RemoteOperationRefused(
                 "Hitachi remote-operation "
                 f"write failed: {response}"
             )

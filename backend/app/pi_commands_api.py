@@ -1,4 +1,4 @@
-"""Secure Pi command queue — dry-run only."""
+"""Secure Pi command queue: dry-run, simulation and physical commands."""
 
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -10,7 +10,7 @@ from sqlalchemy import select
 from .auth import get_current_user, require_technician
 from .database import SessionLocal
 from .models import Device, User
-from .pi_command_queue import PiQueuedCommand
+from .pi_command_queue import PiQueuedCommand, describe_physical_result
 from .pi_registered_devices import PiRegisteredDevice
 from .pi_signed_discovery import collector_id_for_pi
 from .printer_discovery_links import PrinterDiscoveryLink
@@ -21,6 +21,10 @@ router = APIRouter(
 )
 
 COMMAND_EXPIRY_SECONDS = 180
+
+# A delivered physical command without a Pi result after this long blocks
+# further physical delivery until an administrator resolves it.
+STALE_DELIVERED_SECONDS = 600
 
 
 @router.post("/{device_id}/dry-run", status_code=201)
@@ -196,14 +200,21 @@ def get_command_status(
         if state == "queued" and expiry <= now:
             state = "expired"
 
-        return {
+        physical = command.command in {
+            "physical_start", "physical_stop"
+        }
+
+        delivered_at = (
+            datetime.fromisoformat(timestamp(command.delivered_at))
+            if command.delivered_at is not None else None
+        )
+
+        response = {
             "command_id": command.command_id,
             "device_id": command.device_id,
             "command": command.command,
             "mode": (
-                "physical" if command.command in {
-                    "physical_start", "physical_stop"
-                }
+                "physical" if physical
                 else "dry_run" if command.command == "dry_run"
                 else "simulation"
             ),
@@ -213,5 +224,87 @@ def get_command_status(
             "delivered_at": timestamp(command.delivered_at),
             "completed_at": timestamp(command.completed_at),
             "result_message": command.result_message,
+            "physical_execution": False,
+        }
+
+        if physical:
+            response.update(describe_physical_result(
+                state, command.result_message
+            ))
+            response["stale"] = bool(
+                state == "delivered"
+                and delivered_at is not None
+                and (now - delivered_at).total_seconds()
+                > STALE_DELIVERED_SECONDS
+            )
+
+        return response
+
+
+@router.post("/{device_id}/resolve/{command_id}")
+def resolve_physical_command(
+    device_id: str,
+    command_id: str,
+    user: User = Depends(get_current_user),
+):
+    """Administrator confirms an uncertain or stale physical command.
+
+    Required after the printer state has been checked locally. It never
+    re-sends or re-executes anything; it only unblocks further delivery.
+    """
+    if user.role != "ADMIN":
+        raise HTTPException(403, "Administrator access required")
+
+    with SessionLocal() as db:
+        device = db.get(Device, device_id)
+
+        if device is None:
+            raise HTTPException(404, "Printer not found")
+
+        if (
+            user.customer_id is not None
+            and user.customer_id != device.customer_id
+        ):
+            raise HTTPException(403, "Printer access denied")
+
+        command = db.get(PiQueuedCommand, command_id)
+
+        if (
+            command is None
+            or command.device_id != device_id
+            or command.command not in {"physical_start", "physical_stop"}
+        ):
+            raise HTTPException(404, "Command unavailable")
+
+        now = datetime.now(timezone.utc)
+        delivered_at = command.delivered_at
+
+        if delivered_at is not None and delivered_at.tzinfo is None:
+            delivered_at = delivered_at.replace(tzinfo=timezone.utc)
+
+        stale = (
+            command.state == "delivered"
+            and delivered_at is not None
+            and (now - delivered_at).total_seconds()
+            > STALE_DELIVERED_SECONDS
+        )
+
+        if command.state != "uncertain" and not stale:
+            raise HTTPException(
+                409, "Only uncertain or stale commands can be resolved"
+            )
+
+        previous = command.result_message
+        command.state = "resolved"
+        command.completed_at = command.completed_at or now
+        command.result_message = (
+            "resolved:" + previous if previous else "resolved"
+        )
+        db.commit()
+
+        return {
+            "command_id": command.command_id,
+            "device_id": command.device_id,
+            "state": "resolved",
             "physical_execution": False,
         }

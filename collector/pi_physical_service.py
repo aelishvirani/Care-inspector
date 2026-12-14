@@ -1,30 +1,491 @@
-"""Secure physical printer command worker."""
+"""Secure physical printer command worker (Start/Stop).
 
+Flow per command (one exclusive Modbus session, never during cloud I/O):
+
+  signed fetch -> persistent claim -> local policy and commissioning gates
+  -> printer lock -> connect -> identity (model, inventory ID, serial)
+  -> readiness -> expiry recheck -> durable "transmitting" marker
+  -> existing HitachiModbusPrinter.start()/stop() -> state readback
+  -> disconnect -> persistent outcome -> signed acknowledgement
+
+A write is never retried. Anything that may have reached the printer
+without a confirmed result is reported as uncertain, and the backend blocks
+further physical delivery until an administrator resolves it.
+
+Run continuously:  python3 -m collector.pi_physical_service
+"""
+
+from __future__ import annotations
+
+import asyncio
 import logging
 import os
+import signal
+import ssl
+import threading
+import time
+from contextlib import AsyncExitStack
 from pathlib import Path
+from typing import NamedTuple
 
 from .pi_command_client import (
     fetch_physical_from_pi,
     acknowledge_physical_from_pi,
 )
-
 from .pi_operation_policy import (
     validate_operation,
     validate_command_target,
 )
-
 from .pi_operation_journal import (
-    claim_command,
-    get_command_state,
+    claim_physical_command,
     complete_physical_operation,
-    pending_physical_acknowledgements,
     mark_physical_acknowledged,
+    mark_physical_transmission,
+    pending_physical_acknowledgements,
+    recover_interrupted_physical_operations,
 )
-
 from .transports.cloud_transaction import cloud_transaction
 
 LOG = logging.getLogger(__name__)
+
+PERMANENT_FAILURE_EXIT_CODE = 78
+
+SUPPORTED_MODELS = frozenset({"UX-D150W"})
+
+# Hitachi TUP-I, UX input registers. Only codes observed on the test
+# printer are interpreted; everything else stays "unknown".
+UX_ONLINE = 0x0031
+UX_RECEPTION_POSSIBLE = 0x0031
+UX_STOPPED = 0x0030
+UX_ACTIVE_OBSERVED = 0x0031
+UX_FAULT = 0x004B
+UX_NO_WARNING = 0x0030
+
+READBACK_POLL_SECONDS = 2.0
+PRINTER_LOCK_TIMEOUT_SECONDS = 30
+
+
+class PhysicalJournalError(Exception):
+    """The local journal could not persist state; stop processing."""
+
+
+class PhysicalRejected(PermissionError):
+    """Definite refusal before any printer write was transmitted."""
+
+    def __init__(self, detail):
+        super().__init__(detail)
+        self.detail = detail
+
+
+class PhysicalOutcome(NamedTuple):
+    state: str
+    result: str
+    detail: str = ""
+
+
+class PhysicalSettings(NamedTuple):
+    backend_url: str
+    device_id: str
+    journal: Path
+
+
+class Commissioning(NamedTuple):
+    serial_number: str
+    ready_statuses: frozenset
+    verify_seconds: float
+
+
+def rejected(detail):
+    return PhysicalOutcome("failed", "physical_rejected", detail)
+
+
+def load_physical_settings(environ=None):
+    env = os.environ if environ is None else environ
+
+    backend_url = env.get("CARE_INSPECTOR_BACKEND_URL", "").strip()
+    device_id = env.get("CARE_INSPECTOR_PHYSICAL_DEVICE_ID", "").strip()
+    journal = env.get("CARE_INSPECTOR_PHYSICAL_JOURNAL", "").strip()
+
+    if not backend_url.startswith("https://"):
+        raise ValueError("HTTPS is required")
+
+    if not device_id or not journal:
+        raise ValueError("Physical device and journal are required")
+
+    db_path = Path(journal).expanduser()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    return PhysicalSettings(backend_url, device_id, db_path)
+
+
+def _parse_status_codes(value):
+    codes = set()
+
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        code = int(item, 16) if item.lower().startswith("0x") else int(item)
+        if not 0 <= code <= 0xFFFF:
+            raise ValueError("Invalid UX status code")
+        codes.add(code)
+
+    if codes & {UX_STOPPED, UX_FAULT}:
+        raise ValueError("Ready status cannot be stopped or fault")
+
+    return frozenset(codes)
+
+
+def physical_commissioning(environ, operation):
+    """Machine-specific values recorded during supervised commissioning."""
+    env = os.environ if environ is None else environ
+
+    if env.get("CARE_INSPECTOR_PHYSICAL_COMMISSIONED", "0") != "1":
+        raise PhysicalRejected("not_commissioned")
+
+    serial = env.get("CARE_INSPECTOR_PHYSICAL_SERIAL", "").strip()
+
+    if not serial.isdigit():
+        raise PhysicalRejected("serial_not_commissioned")
+
+    try:
+        ready = _parse_status_codes(
+            env.get("CARE_INSPECTOR_UX_READY_STATUS", "")
+        )
+        verify_seconds = float(
+            env.get("CARE_INSPECTOR_PHYSICAL_VERIFY_SECONDS", "90")
+        )
+    except ValueError:
+        raise PhysicalRejected("invalid_commissioning_values")
+
+    if not 5 <= verify_seconds <= 600:
+        raise PhysicalRejected("invalid_commissioning_values")
+
+    # Start can only be verified against an independently observed code.
+    if operation == "start" and not ready:
+        raise PhysicalRejected("ready_status_not_commissioned")
+
+    return Commissioning(serial, ready, verify_seconds)
+
+
+def validate_physical_request(command, expected_device_id, environ=None):
+    if command.get("mode") != "physical":
+        raise PhysicalRejected("invalid_command_mode")
+
+    if command.get("physical_execution") is not False:
+        raise PhysicalRejected("unexpected_execution_flag")
+
+    operation = {
+        "physical_start": "start",
+        "physical_stop": "stop",
+    }.get(command.get("command"))
+
+    if operation is None:
+        raise PhysicalRejected("unsupported_command")
+
+    try:
+        validate_command_target(command, expected_device_id)
+    except PermissionError as exc:
+        raise PhysicalRejected(
+            "expired_before_transmission"
+            if "expired" in str(exc).lower()
+            else "printer_identity_mismatch"
+        )
+    except (ValueError, KeyError, TypeError):
+        raise PhysicalRejected("invalid_command")
+
+    try:
+        validate_operation(operation, environ)
+    except PermissionError:
+        raise PhysicalRejected("physical_execution_disabled")
+
+    return operation
+
+
+def classify_ux_operation(operation_status, ready_statuses=frozenset()):
+    """Conservative interpretation of observed UX-D150W states."""
+    if operation_status == UX_STOPPED:
+        return "stopped"
+    if operation_status in ready_statuses:
+        return "ready"
+    if operation_status == UX_ACTIVE_OBSERVED:
+        return "active_unverified"
+    if operation_status == UX_FAULT:
+        return "fault"
+    return "unknown"
+
+
+def verify_operation_readiness(status, operation, ready_statuses=frozenset()):
+    """Return "ready" or "already_in_state"; raise PhysicalRejected."""
+    if operation not in {"start", "stop"}:
+        raise PhysicalRejected("unsupported_command")
+
+    if status.get("model_name") not in SUPPORTED_MODELS:
+        raise PhysicalRejected("model_not_supported")
+
+    if status.get("online") is not True:
+        raise PhysicalRejected("printer_offline")
+
+    if status.get("reception_possible") is not True:
+        raise PhysicalRejected("reception_unavailable")
+
+    state = status.get("operation_state")
+
+    if state == "fault":
+        raise PhysicalRejected("printer_fault")
+
+    if state == "unknown":
+        raise PhysicalRejected("operation_state_unknown")
+
+    # Nothing is transmitted for a printer that is already stopped.
+    if operation == "stop" and state == "stopped":
+        return "already_in_state"
+
+    if status.get("warning_status_raw") != UX_NO_WARNING:
+        raise PhysicalRejected("warning_active")
+
+    if operation == "start":
+        if state == "ready":
+            return "already_in_state"
+        if state != "stopped":
+            raise PhysicalRejected("printer_not_stopped")
+        return "ready"
+
+    return "ready"
+
+
+async def read_operation_status(driver, ready_statuses=frozenset()):
+    connection, reception, operation, warning = (
+        await driver._read_input_registers(0x0000, 4)
+    )
+    return {
+        "online": connection == UX_ONLINE,
+        "reception_possible": reception == UX_RECEPTION_POSSIBLE,
+        "operation_status_raw": operation,
+        "operation_state": classify_ux_operation(operation, ready_statuses),
+        "warning_status_raw": warning,
+    }
+
+
+async def verify_printer_for_command(
+    driver, target, expected_device_id, commissioning,
+):
+    """Identity and readiness on an already connected driver.
+
+    The inventory ID is derived with the same function as signed discovery,
+    from the identity read on this very connection.
+    """
+    from .printer_detection import detect_configured_printers
+
+    identity = await driver.read_identity()
+    model = str(identity.get("model_name") or "").strip()
+    serial = str(identity.get("serial_number") or "").strip()
+
+    if model not in SUPPORTED_MODELS:
+        raise PhysicalRejected("model_not_supported")
+
+    inventory = detect_configured_printers(
+        [target],
+        {target.protocol: lambda _target: {
+            "model_name": model, "serial_number": serial,
+        }},
+    )
+
+    if len(inventory) != 1 or inventory[0]["device_id"] != expected_device_id:
+        raise PhysicalRejected("printer_identity_mismatch")
+
+    if serial != commissioning.serial_number:
+        raise PhysicalRejected("serial_not_commissioned")
+
+    status = await read_operation_status(driver, commissioning.ready_statuses)
+    status.update({
+        "device_id": expected_device_id,
+        "model_name": model,
+        "serial_number": serial,
+    })
+    return status
+
+
+async def verify_operation_result(
+    driver, operation, commissioning,
+    *, sleep=asyncio.sleep, monotonic=time.monotonic,
+):
+    """Read back the printer state after an accepted write. Never re-sends."""
+    targets = (
+        {UX_STOPPED} if operation == "stop"
+        else set(commissioning.ready_statuses)
+    )
+    deadline = monotonic() + commissioning.verify_seconds
+
+    while True:
+        await sleep(READBACK_POLL_SECONDS)
+
+        try:
+            status = await read_operation_status(
+                driver, commissioning.ready_statuses
+            )
+        except Exception:
+            return PhysicalOutcome(
+                "uncertain", "physical_accepted_unverified",
+                "readback_failed",
+            )
+
+        code = status["operation_status_raw"]
+
+        if status["online"] and code in targets:
+            return PhysicalOutcome(
+                "completed", "physical_verified",
+                f"{'stopped' if operation == 'stop' else 'ready'}_{code:04x}",
+            )
+
+        if code == UX_FAULT:
+            return PhysicalOutcome(
+                "uncertain", "physical_accepted_unverified",
+                "fault_after_write",
+            )
+
+        if monotonic() >= deadline:
+            return PhysicalOutcome(
+                "uncertain", "physical_accepted_unverified",
+                f"readback_timeout_{code:04x}",
+            )
+
+
+async def _execute_session(
+    command, operation, target, settings, commissioning, db_path,
+    *, build_driver, sleep, monotonic,
+):
+    from .printers.hitachi_modbus import (
+        HitachiModbusPrinter,
+        RemoteOperationNotSent,
+        RemoteOperationRefused,
+    )
+
+    driver = build_driver(target, printer_id=settings.device_id)
+
+    if type(driver) is not HitachiModbusPrinter:
+        return rejected("unsupported_driver")
+
+    try:
+        # Pre-transmission: every failure here is a definite rejection.
+        try:
+            if await driver.connect() is not True:
+                return rejected("printer_unreachable")
+
+            status = await verify_printer_for_command(
+                driver, target, settings.device_id, commissioning
+            )
+            readiness = verify_operation_readiness(
+                status, operation, commissioning.ready_statuses
+            )
+        except PhysicalRejected as exc:
+            return rejected(exc.detail)
+        except Exception as exc:
+            LOG.warning("Printer verification failed: %s", type(exc).__name__)
+            return rejected("printer_read_failed")
+
+        if readiness == "already_in_state":
+            return PhysicalOutcome(
+                "completed", "physical_already_in_state",
+                "already_stopped" if operation == "stop" else "already_ready",
+            )
+
+        try:
+            validate_command_target(command, settings.device_id)
+        except PermissionError:
+            return rejected("expired_before_transmission")
+
+        if not mark_physical_transmission(db_path, command["command_id"]):
+            raise PhysicalJournalError("Transmission marker not persisted")
+
+        # Transmission through the existing driver. Never retried.
+        LOG.warning(
+            "Transmitting physical %s: %s", operation, command["command_id"]
+        )
+        try:
+            await getattr(driver, operation)()
+        except RemoteOperationNotSent:
+            return rejected("printer_offline_at_transmission")
+        except RemoteOperationRefused:
+            return PhysicalOutcome(
+                "failed", "physical_refused", "modbus_exception_response"
+            )
+        except Exception as exc:
+            LOG.error("Write outcome unknown: %s", type(exc).__name__)
+            return PhysicalOutcome(
+                "uncertain", "physical_uncertain", "write_response_lost"
+            )
+
+        return await verify_operation_result(
+            driver, operation, commissioning,
+            sleep=sleep, monotonic=monotonic,
+        )
+
+    finally:
+        await driver.disconnect()
+
+
+async def execute_physical_command(
+    command, settings, environ, *, db_path,
+    get_target=None, build_driver=None, access=None,
+    sleep=asyncio.sleep, monotonic=time.monotonic,
+):
+    """Process one claimed command and return its PhysicalOutcome."""
+    from .pi_driver_registry import build_pi_driver
+    from .pi_telemetry_service import get_single_target
+    from .printer_access import printer_access
+
+    get_target = get_target or get_single_target
+    build_driver = build_driver or build_pi_driver
+    access = access or printer_access
+
+    try:
+        operation = validate_physical_request(
+            command, settings.device_id, environ
+        )
+        commissioning = physical_commissioning(environ, operation)
+    except PhysicalRejected as exc:
+        return rejected(exc.detail)
+
+    try:
+        target = await asyncio.to_thread(
+            get_target, settings.backend_url, environ
+        )
+    except Exception as exc:
+        LOG.warning("Printer target unavailable: %s", type(exc).__name__)
+        return rejected("printer_target_unavailable")
+
+    async with AsyncExitStack() as stack:
+        try:
+            await stack.enter_async_context(
+                access(environ, timeout=PRINTER_LOCK_TIMEOUT_SECONDS)
+            )
+        except Exception:
+            return rejected("printer_access_busy")
+
+        return await _execute_session(
+            command, operation, target, settings, commissioning, db_path,
+            build_driver=build_driver, sleep=sleep, monotonic=monotonic,
+        )
+
+
+def flush_physical_acknowledgements(
+    settings, environ, *, acknowledge, transaction,
+):
+    for command_id, result, detail in pending_physical_acknowledgements(
+        settings.journal, with_detail=True
+    ):
+        with transaction(environ) as post:
+            acknowledge(
+                settings.backend_url, command_id, result,
+                detail=detail, post=post,
+            )
+
+        if not mark_physical_acknowledged(settings.journal, command_id):
+            raise PhysicalJournalError("Could not persist acknowledgement")
+
+        LOG.info("Physical result acknowledged: %s (%s %s)",
+                 command_id, result, detail)
 
 
 def run_once(
@@ -32,267 +493,125 @@ def run_once(
     fetch=fetch_physical_from_pi,
     acknowledge=acknowledge_physical_from_pi,
     transaction=cloud_transaction,
+    execute=execute_physical_command,
 ):
     env = os.environ if environ is None else environ
+    settings = load_physical_settings(env)
+    db_path = settings.journal
 
-    backend_url = env.get(
-        "CARE_INSPECTOR_BACKEND_URL", ""
-    ).strip()
+    # Never leave a claimed command without an outcome after a crash.
+    for command_id, result in recover_interrupted_physical_operations(db_path):
+        LOG.warning("Interrupted physical command resolved as %s: %s",
+                    result, command_id)
 
-    device_id = env.get(
-        "CARE_INSPECTOR_PHYSICAL_DEVICE_ID", ""
-    ).strip()
-
-    journal = env.get(
-        "CARE_INSPECTOR_PHYSICAL_JOURNAL", ""
-    ).strip()
-
-    if not backend_url.startswith("https://"):
-        raise ValueError("HTTPS is required")
-
-    if not device_id or not journal:
-        raise ValueError(
-            "Physical device and journal are required"
-        )
-
-    db_path = Path(journal).expanduser()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    for command_id, result in (
-        pending_physical_acknowledgements(db_path)
-    ):
-        with transaction(env) as post:
-            acknowledge(
-                backend_url,
-                command_id,
-                result,
-                post=post,
-            )
-
-        if not mark_physical_acknowledged(
-            db_path, command_id
-        ):
-            raise RuntimeError(
-                "Could not persist physical acknowledgement"
-            )
-
-        LOG.info(
-            "Physical acknowledgement recovered: %s (%s)",
-            command_id,
-            result,
-        )
+    flush_physical_acknowledgements(
+        settings, env, acknowledge=acknowledge, transaction=transaction,
+    )
 
     # Physical delivery is disabled unless explicitly enabled.
-    if env.get(
-        "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_DELIVERY", "0"
-    ) != "1":
+    if env.get("CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_DELIVERY", "0") != "1":
         raise PermissionError("Physical command delivery disabled")
 
-    import asyncio
-
     with transaction(env) as post:
-        commands = fetch(backend_url, post=post)
+        commands = fetch(settings.backend_url, post=post)
 
     results = []
 
     for command in commands:
         command_id = command["command_id"]
 
-        if not claim_command(db_path, command_id):
-            LOG.warning(
-                "Duplicate physical command blocked: %s",
-                command_id,
-            )
+        if not claim_physical_command(db_path, command_id, command["command"]):
+            LOG.warning("Duplicate physical command blocked: %s", command_id)
             continue
 
         try:
-            operation = validate_physical_request(
-                command, device_id, env
+            outcome = asyncio.run(
+                execute(command, settings, env, db_path=db_path)
             )
-
-            status = asyncio.run(
-                verify_printer_for_command(
-                    backend_url, device_id, env
-                )
-            )
-
-            readiness = verify_operation_readiness(
-                status, operation
-            )
-
-            LOG.info(
-                "Command %s readiness: %s",
-                command_id, readiness,
-            )
-
-            # No physical writes before commissioning.
-            raise PermissionError(
-                "Physical execution not commissioned"
-            )
-
+        except PhysicalJournalError:
+            raise
         except Exception as exc:
-            LOG.warning(
-                "Physical command rejected: %s: %s",
-                command_id, exc,
-            )
+            LOG.error("Physical command aborted: %s: %s",
+                      command_id, type(exc).__name__)
+            recover_interrupted_physical_operations(db_path)
+            continue
 
         if not complete_physical_operation(
-            db_path, command_id, "failed"
+            db_path, command_id, outcome.state, outcome.result, outcome.detail
         ):
-            raise RuntimeError("Result persistence failed")
+            raise PhysicalJournalError("Result persistence failed")
+
+        LOG.info("Physical command %s: %s %s",
+                 command_id, outcome.result, outcome.detail)
 
         results.append({
             "command_id": command_id,
-            "state": "failed",
-            "physical_execution": False,
+            "state": outcome.state,
+            "result": outcome.result,
+            "detail": outcome.detail,
+            "physical_execution": outcome.result == "physical_verified",
         })
 
-    for command_id, result in pending_physical_acknowledgements(db_path):
-        with transaction(env) as post:
-            acknowledge(
-                backend_url, command_id, result, post=post
-            )
-
-        if not mark_physical_acknowledged(db_path, command_id):
-            raise RuntimeError("Acknowledgement persistence failed")
+    flush_physical_acknowledgements(
+        settings, env, acknowledge=acknowledge, transaction=transaction,
+    )
 
     return results
 
 
+def run_service(environ=None, *, run=run_once, stop=None, wait=None):
+    """Continuous polling with bounded backoff on transient failures."""
+    from .pi_cloud_reconnect import retry_delay
 
-async def verify_printer_for_command(
-    backend_url,
-    expected_device_id,
-    environ=None,
-):
-    """Verify physical printer identity and communication readiness.
+    env = os.environ if environ is None else environ
+    stop = stop or threading.Event()
+    wait = wait or stop.wait
 
-    Reference: Hitachi LAN Communication TUP-I,
-    Fifth Edition, UX Input Registers, page 71.
-    """
-    import asyncio
+    interval = float(env.get("CARE_INSPECTOR_PHYSICAL_POLL_SECONDS", "15"))
+    if not 5 <= interval <= 3600:
+        raise ValueError("Physical poll interval must be 5-3600 seconds")
 
-    from .pi_telemetry_service import (
-        get_single_target,
-        identify_single_printer,
+    attempt = 0
+
+    while not stop.is_set():
+        try:
+            run(env)
+            attempt = 0
+            delay = interval
+        except (
+            PermissionError, FileNotFoundError, ValueError,
+            PhysicalJournalError, ssl.SSLCertVerificationError,
+        ):
+            raise
+        except (ConnectionError, TimeoutError, OSError, RuntimeError) as exc:
+            attempt += 1
+            delay = retry_delay(attempt, base_seconds=interval,
+                                max_seconds=max(300, interval))
+            LOG.warning("Physical command polling interrupted: %s; retry in %.0fs",
+                        type(exc).__name__, delay)
+        wait(delay)
+
+
+def main():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    from .pi_driver_registry import build_pi_driver
-    from .printers.hitachi_modbus import HitachiModbusPrinter
+    stop = threading.Event()
 
-    target = await asyncio.to_thread(
-        get_single_target, backend_url, environ
-    )
-
-    actual_device_id = await asyncio.to_thread(
-        identify_single_printer, target
-    )
-
-    if actual_device_id != expected_device_id:
-        raise PermissionError("Physical printer identity mismatch")
-
-    driver = build_pi_driver(
-        target, printer_id=actual_device_id
-    )
-
-    if type(driver) is not HitachiModbusPrinter:
-        raise PermissionError("Unsupported physical printer driver")
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
 
     try:
-        if await driver.connect() is not True:
-            raise ConnectionError("Physical printer unavailable")
-
-        identity = await driver.read_identity()
-
-        if identity.get("model_name", "").strip() != "UX-D150W":
-            raise PermissionError("Unverified printer model")
-
-        connection, reception, operation, warning = (
-            await driver._read_input_registers(0x0000, 4)
-        )
-
-        return {
-            "device_id": actual_device_id,
-            "model_name": identity["model_name"],
-            "serial_number": identity["serial_number"],
-            "online": connection == 0x0031,
-            "reception_possible": reception == 0x0031,
-            "operation_status_raw": operation,
-            "operation_state": classify_ux_operation(operation),
-            "warning_status_raw": warning,
-            "physical_execution": False,
-        }
-
-    finally:
-        await driver.disconnect()
+        run_service(stop=stop)
+    except (
+        PermissionError, FileNotFoundError, ValueError,
+        PhysicalJournalError, ssl.SSLCertVerificationError,
+    ) as exc:
+        LOG.error("Physical command worker requires review: %s: %s",
+                  type(exc).__name__, exc)
+        raise SystemExit(PERMANENT_FAILURE_EXIT_CODE) from exc
 
 
-def validate_physical_request(
-    command,
-    expected_device_id,
-    environ=None,
-):
-    if command.get("mode") != "physical":
-        raise PermissionError("Invalid physical command mode")
-
-    if command.get("physical_execution") is not False:
-        raise PermissionError("Unexpected execution flag")
-
-    operations = {
-        "physical_start": "start",
-        "physical_stop": "stop",
-    }
-
-    operation = operations.get(command.get("command"))
-
-    if operation is None:
-        raise ValueError("Unsupported physical command")
-
-    validate_command_target(
-        command, expected_device_id
-    )
-
-    validate_operation(operation, environ)
-
-    return operation
-
-
-def classify_ux_operation(operation_status):
-    """Conservative interpretation of observed UX-D150W states."""
-    return {
-        0x0030: "stopped",
-        0x0031: "active_unverified",
-        0x004B: "fault",
-    }.get(operation_status, "unknown")
-
-
-def verify_operation_readiness(status, operation):
-    if operation not in {"start", "stop"}:
-        raise ValueError("Unsupported operation")
-
-    if status.get("model_name") != "UX-D150W":
-        raise PermissionError("Printer model mismatch")
-
-    if status.get("online") is not True:
-        raise PermissionError("Printer offline")
-
-    if status.get("reception_possible") is not True:
-        raise PermissionError("Printer reception unavailable")
-
-    state = status.get("operation_state")
-
-    if state == "fault":
-        raise PermissionError("Printer fault detected")
-
-    if state == "unknown":
-        raise PermissionError("Unknown printer state")
-
-    if status.get("warning_status_raw") != 0x0030:
-        raise PermissionError("Unverified warning status")
-
-    if operation == "start" and state != "stopped":
-        raise PermissionError("Printer is not stopped")
-
-    if operation == "stop" and state == "stopped":
-        return "already_stopped"
-
-    return "requires_commissioning"
+if __name__ == "__main__":
+    main()

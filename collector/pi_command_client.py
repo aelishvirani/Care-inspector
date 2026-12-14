@@ -470,13 +470,12 @@ def acknowledge_physical_command(
     command_id,
     result,
     *,
+    detail="",
     post=post_json,
 ):
-    if result not in {
-        "physical_completed",
-        "physical_failed",
-        "physical_uncertain",
-    }:
+    from .pi_operation_journal import PHYSICAL_RESULT_STATES
+
+    if result not in PHYSICAL_RESULT_STATES:
         raise ValueError("Invalid physical result")
 
     challenge = post(
@@ -494,27 +493,41 @@ def acknowledge_physical_command(
             challenge["nonce_b64"],
             command_id,
             result,
+            detail,
         )
     )
+
+    payload = {
+        "hardware_id": hardware_id,
+        "challenge_id": challenge_id,
+        "command_id": command_id,
+        "result": result,
+        "signature_b64": base64.b64encode(
+            signature
+        ).decode("ascii"),
+    }
+
+    if detail:
+        payload["detail"] = detail
 
     response = post(
         backend_url,
         "/api/pi-commands/physical/ack",
-        {
-            "hardware_id": hardware_id,
-            "challenge_id": challenge_id,
-            "command_id": command_id,
-            "result": result,
-            "signature_b64": base64.b64encode(
-                signature
-            ).decode("ascii"),
-        },
+        payload,
     )
+
+    # An administrator may have resolved an unresolved command before the
+    # late acknowledgement arrived; the backend records it either way.
+    expected_state = PHYSICAL_RESULT_STATES[result]
 
     if (
         response.get("command_id") != command_id
-        or response.get("state") != result.removeprefix("physical_")
-        or response.get("physical_execution") is not False
+        or response.get("state") not in {expected_state, "resolved"}
+        or response.get("physical_execution")
+        is not (
+            result == "physical_verified"
+            and response.get("state") == expected_state
+        )
     ):
         raise PermissionError(
             "Invalid command acknowledgement"
@@ -529,6 +542,7 @@ def acknowledge_physical_from_pi(
     result,
     key_path: Path = DEFAULT_KEY_PATH,
     *,
+    detail="",
     post=post_json,
 ):
     if not key_path.is_file():
@@ -551,5 +565,6 @@ def acknowledge_physical_from_pi(
         key,
         command_id,
         result,
+        detail=detail,
         post=post,
     )

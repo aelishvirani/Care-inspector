@@ -762,18 +762,27 @@ def fetch_physical_commands(request: CommandFetchProof):
         }
 
 
-@router.post("/physical/ack")
-def acknowledge_physical_command(request: CommandAckProof):
-    results = {
-        "physical_completed": "completed",
-        "physical_failed": "failed",
-        "physical_uncertain": "uncertain",
-    }
+class PhysicalAckProof(CommandAckProof):
+    detail: str = Field(
+        default="", max_length=64, pattern=r"^[a-z0-9_]*$"
+    )
 
-    if request.result not in results:
+
+@router.post("/physical/ack")
+def acknowledge_physical_command(request: PhysicalAckProof):
+    from .pi_command_queue import (
+        PHYSICAL_OUTCOMES,
+        physical_result_message,
+    )
+
+    if request.result not in PHYSICAL_OUTCOMES:
         raise HTTPException(400, "Unsupported command result")
 
-    outcome = results[request.result]
+    outcome = PHYSICAL_OUTCOMES[request.result]["state"]
+    executed = request.result == "physical_verified"
+    message = physical_result_message(
+        request.result, request.detail
+    )
 
     with SessionLocal() as db:
         now = datetime.now(timezone.utc)
@@ -817,6 +826,7 @@ def acknowledge_physical_command(request: CommandAckProof):
                     challenge.nonce_b64,
                     request.command_id,
                     request.result,
+                    request.detail,
                 ),
             )
 
@@ -850,11 +860,38 @@ def acknowledge_physical_command(request: CommandAckProof):
             db.rollback()
             raise HTTPException(409, "Challenge unavailable")
 
-        if command.state == outcome:
+        # Repeated acknowledgement after a lost response.
+        if command.state == outcome and (
+            command.result_message == message
+            or command.result_message == request.result
+        ):
             db.commit()
             return {
                 "command_id": request.command_id,
                 "state": outcome,
+                "result": request.result.removeprefix("physical_"),
+                "physical_execution": executed,
+            }
+
+        # Administrator already resolved it: keep the Pi's late evidence.
+        if command.state == "resolved":
+            if command.result_message in (None, "resolved"):
+                db.execute(
+                    update(PiQueuedCommand)
+                    .execution_options(synchronize_session=False)
+                    .where(
+                        PiQueuedCommand.command_id
+                        == request.command_id,
+                        PiQueuedCommand.state == "resolved",
+                    )
+                    .values(result_message="resolved:" + message)
+                )
+
+            db.commit()
+            return {
+                "command_id": request.command_id,
+                "state": "resolved",
+                "result": request.result.removeprefix("physical_"),
                 "physical_execution": False,
             }
 
@@ -871,7 +908,7 @@ def acknowledge_physical_command(request: CommandAckProof):
             .values(
                 state=outcome,
                 completed_at=now,
-                result_message=request.result,
+                result_message=message,
             )
         )
 
@@ -884,5 +921,6 @@ def acknowledge_physical_command(request: CommandAckProof):
         return {
             "command_id": request.command_id,
             "state": outcome,
-            "physical_execution": False,
+            "result": request.result.removeprefix("physical_"),
+            "physical_execution": executed,
         }

@@ -22,6 +22,7 @@ from .transports.cloud_transaction import cloud_transaction
 from urllib.parse import urlsplit
 from .printer_detection import PrinterTarget, detect_configured_printers
 from .hitachi_identity_probe import probe_hitachi_modbus
+from .printer_access import printer_access, printer_access_sync
 
 LOG = logging.getLogger(__name__)
 # sysexits.h EX_CONFIG: tell systemd not to restart after a permanent fault.
@@ -68,6 +69,7 @@ async def monitor_one_printer(
     *, build_driver=build_pi_driver, send=send_from_pi,
     interval_seconds: float = 5, retry_seconds: float = 5,
     should_stop=lambda: False, sleep=asyncio.sleep,
+    access=None,
 ) -> None:
     """Read and send serially; no parallel writes, command channel or stale queue.
 
@@ -78,18 +80,21 @@ async def monitor_one_printer(
         raise ValueError("Invalid collection/retry interval")
     retry_delay = retry_seconds
     max_retry_delay = max(60, retry_seconds)
+    # Serialize Modbus sessions with the physical command worker.
+    access = access or (lambda: printer_access())
 
     while not should_stop():
         try:
-            driver = build_driver(target, printer_id=printer_id)
+            async with access():
+                driver = build_driver(target, printer_id=printer_id)
 
-            try:
-                if await driver.connect() is False:
-                    raise ConnectionError("Printer unavailable")
+                try:
+                    if await driver.connect() is False:
+                        raise ConnectionError("Printer unavailable")
 
-                reading = await driver.read_measurement()
-            finally:
-                await driver.disconnect()
+                    reading = await driver.read_measurement()
+                finally:
+                    await driver.disconnect()
 
             if reading.get("device_id") != printer_id:
                 raise ValueError("Driver returned unexpected printer identity")
@@ -174,7 +179,11 @@ async def run_service(environ=None, *, get_target=get_single_target,
     while not stop.is_set():
         try:
             target = await asyncio.to_thread(get_target, backend_url, env)
-            printer_id = await asyncio.to_thread(identify, target)
+            def identify_exclusively(item):
+                with printer_access_sync(env):
+                    return identify(item)
+
+            printer_id = await asyncio.to_thread(identify_exclusively, target)
         except (PermissionError, FileNotFoundError, ValueError):
             raise
         except (

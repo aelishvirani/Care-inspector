@@ -1,3 +1,4 @@
+import { PHYSICAL_TERMINAL_STATES } from './physicalCommandOutcome'
 import {
   apiGet,
   apiPost,
@@ -119,7 +120,8 @@ export async function waitForPhysicalCommand(
   commandId,
   onStatus = () => {}
 ) {
-  const deadline = Date.now() + 210000
+  // Queue expiry (180 s) + Pi readback window + NB-IoT acknowledgement.
+  const deadline = Date.now() + 330000
 
   while (Date.now() < deadline) {
     const result = await getPhysicalCommandStatus(
@@ -129,12 +131,7 @@ export async function waitForPhysicalCommand(
 
     onStatus(result)
 
-    if ([
-      'completed',
-      'failed',
-      'uncertain',
-      'expired',
-    ].includes(result.state)) {
+    if (PHYSICAL_TERMINAL_STATES.includes(result.state)) {
       return result
     }
 
@@ -146,6 +143,7 @@ export async function waitForPhysicalCommand(
   return {
     command_id: commandId,
     state: 'unconfirmed',
+    physical_execution: false,
     message: 'Printer outcome not confirmed. Do not retry automatically.',
   }
 }

@@ -20,6 +20,8 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadOnlyPaths=/var/lib/care-inspector /etc/care-inspector
+# Printer Modbus lock shared with the physical command worker.
+ReadWritePaths=/run/lock/care-inspector
 
 [Install]
 WantedBy=multi-user.target

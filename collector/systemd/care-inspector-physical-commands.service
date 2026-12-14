@@ -1,0 +1,36 @@
+[Unit]
+Description=Care-Inspector signed physical printer Start/Stop worker
+Wants=network-online.target
+After=network-online.target time-sync.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=careinspector
+Group=careinspector
+SupplementaryGroups=dialout
+WorkingDirectory=/opt/care-inspector
+EnvironmentFile=/etc/care-inspector/pi-cloud.env
+Environment=CARE_INSPECTOR_PHYSICAL_JOURNAL=/var/lib/care-inspector/physical/journal.sqlite3
+ExecStart=/opt/care-inspector/.venv/bin/python -m collector.pi_physical_service
+Restart=on-failure
+# 78: configuration, authorization or journal fault needs review.
+RestartPreventExitStatus=78
+RestartSec=15
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+StateDirectory=care-inspector/physical
+ReadOnlyPaths=/var/lib/care-inspector /etc/care-inspector
+ReadWritePaths=/var/lib/care-inspector/physical /run/lock/care-inspector
+
+[Install]
+WantedBy=multi-user.target
+
+# Opt-in only. Executes Start/Stop on the commissioned printer when
+# CARE_INSPECTOR_ENABLE_PHYSICAL_COMMANDS=1 and
+# CARE_INSPECTOR_PHYSICAL_COMMISSIONED=1 are set after supervised
+# commissioning. Restarting this service never restarts the printer and
+# never re-sends a command: interrupted commands are reported, not retried.

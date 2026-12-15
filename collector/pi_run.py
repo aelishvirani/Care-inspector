@@ -3,6 +3,7 @@
     python3 -m collector.pi_run cloud       # cloud auth + heartbeat
     python3 -m collector.pi_run telemetry   # printer telemetry
     python3 -m collector.pi_run physical    # Start/Stop worker
+    python3 -m collector.pi_run link        # all three over one kept-open link
     python3 -m collector.pi_run status      # read-only printer status
     python3 -m collector.pi_run check       # show loaded settings only
 
@@ -25,6 +26,7 @@ SERVICES = {
     "cloud": "collector.pi_cloud_service",
     "telemetry": "collector.pi_telemetry_service",
     "physical": "collector.pi_physical_service",
+    "link": "collector.pi_link_service",
     "status": "collector.pi_status_check",
 }
 
@@ -43,6 +45,7 @@ KNOWN_SETTINGS = frozenset({
     "CARE_INSPECTOR_PHYSICAL_DEVICE_ID",
     "CARE_INSPECTOR_PHYSICAL_JOURNAL",
     "CARE_INSPECTOR_PHYSICAL_POLL_SECONDS",
+    "CARE_INSPECTOR_LINK_INTERVAL_SECONDS",
     "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_DELIVERY",
     "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMANDS",
     "CARE_INSPECTOR_PHYSICAL_COMMISSIONED",
@@ -143,7 +146,7 @@ def main(argv=None, *, run_module=runpy.run_module, environ=None):
 
     if len(argv) != 1 or argv[0] not in {*SERVICES, "check"}:
         print("Usage: python3 -m collector.pi_run "
-              "cloud|telemetry|physical|status|check", file=sys.stderr)
+              "cloud|telemetry|physical|link|status|check", file=sys.stderr)
         return 2
 
     path, settings = load_settings(environ)

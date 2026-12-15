@@ -1,0 +1,41 @@
+[Unit]
+Description=Care-Inspector real-time Pi link (telemetry, check-in and Start/Stop over one connection)
+Wants=network-online.target
+After=network-online.target time-sync.target
+# Wait for the SIM7028 USB modem at boot.
+Wants=dev-ttyACM0.device
+After=dev-ttyACM0.device
+# Replaces these three; never run them at the same time.
+Conflicts=care-inspector-cloud-heartbeat.service care-inspector-pi-telemetry.service care-inspector-physical-commands.service
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=careinspector
+Group=careinspector
+SupplementaryGroups=dialout
+WorkingDirectory=/opt/care-inspector
+EnvironmentFile=/etc/care-inspector/pi-cloud.env
+Environment=CARE_INSPECTOR_PHYSICAL_JOURNAL=/var/lib/care-inspector/physical/journal.sqlite3
+ExecStart=/opt/care-inspector/.venv/bin/python -m collector.pi_link_service
+Restart=on-failure
+# 78: configuration, authorization or journal fault needs review.
+RestartPreventExitStatus=78
+RestartSec=5
+# A running Start/Stop is allowed to finish and record its result.
+TimeoutStopSec=300
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+StateDirectory=care-inspector/physical
+ReadOnlyPaths=/var/lib/care-inspector /etc/care-inspector
+ReadWritePaths=/var/lib/care-inspector/physical /run/lock/care-inspector
+
+[Install]
+WantedBy=multi-user.target
+
+# Printer writes still depend only on the flags in pi-cloud.env.
+# Restarting this service never restarts the printer and never re-sends a
+# command: interrupted commands are reported, not retried.

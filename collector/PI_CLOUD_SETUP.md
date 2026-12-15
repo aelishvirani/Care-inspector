@@ -54,3 +54,26 @@ cd ~/Care-inspector && sudo sh collector/systemd/install-pi-services.sh
 The script copies `collector/` to `/opt/care-inspector` (root-owned, venv using the system packages), moves the printer list to `/etc/care-inspector/printer-targets.json` and the physical journal to `/var/lib/care-inspector/physical/journal.sqlite3` (SQLite backup copy; the old file is left in place), runs the read-only preflight, then enables and starts the three units. Re-run it after every `git pull` to deploy the new code. Do not run `pi_run` by hand while the services are running.
 
 Printer writes still follow only `CARE_INSPECTOR_ENABLE_PHYSICAL_COMMANDS` and `CARE_INSPECTOR_PHYSICAL_COMMISSIONED`; after changing the file, `sudo systemctl restart care-inspector-physical-commands`. A restart never restarts the printer or re-sends a command.
+
+## Real-time link (one connection instead of three services)
+
+The three services above each open a new modem TCP + TLS connection for
+every request (about 13 s each over NB-IoT, two per action). The link keeps
+one connection open and sends everything over it:
+
+    cd ~/Care-inspector && sudo sh collector/systemd/install-pi-services.sh link
+
+- One signed exchange every `CARE_INSPECTOR_LINK_INTERVAL_SECONDS` (default
+  8, range 3-20) carries the latest reading and finished Start/Stop results.
+- The server holds each exchange open until a command is queued, so a
+  dashboard click reaches the Pi in about one network round trip.
+- Every exchange is signed with the registered Pi key over a single-use
+  server nonce; the reply hands out the next nonce (no extra round trip).
+- Start/Stop still runs through the same worker, journal, commissioning
+  gates and readback. A command is never executed twice and a write is
+  never re-sent.
+- Mobile data: roughly 15-20 MB a day at 8 s, about half at 20 s.
+
+Logs: `journalctl -u care-inspector-pi-link -f`.
+Back to the three separate services:
+`sudo sh collector/systemd/install-pi-services.sh` (no argument).

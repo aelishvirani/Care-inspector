@@ -122,6 +122,26 @@ class SIM7028HTTPSTests(unittest.TestCase):
         self.assertGreaterEqual(clock["now"] - 1000.0, 30)
         self.assertLess(clock["now"] - 1000.0, 32)
 
+    def test_server_closed_connection_reported_at_once(self):
+        from collector.transports.sim7028_https import ModemConnectionClosed
+
+        tcp = ModemTCP(MagicMock())
+
+        with patch.object(tcp, "command", return_value=[
+            "+IPCLOSE: 0,1", "+CIPRXGET: 4,0,0", "OK",
+        ]):
+            with self.assertRaises(ModemConnectionClosed):
+                tcp.receive()
+
+    def test_data_left_after_close_is_still_read(self):
+        tcp = ModemTCP(MagicMock())
+
+        with patch.object(tcp, "command", side_effect=[
+            ["+IPCLOSE: 0,1", "+CIPRXGET: 4,0,2", "OK"],
+            ["+CIPRXGET: 3,0,2,0", "6869", "OK"],
+        ]):
+            self.assertEqual(tcp.receive(), b"hi")
+
     def test_network_registration_denied(self):
         tcp = ModemTCP(MagicMock())
 

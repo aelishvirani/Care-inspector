@@ -517,6 +517,50 @@ def flush_physical_acknowledgements(
                  command_id, result, detail)
 
 
+def process_physical_command(
+    command, settings, env, *, execute=execute_physical_command,
+):
+    """Claim, execute once and persist the outcome of one fetched command.
+
+    Returns the result, or None when the journal already knows this
+    command (never executed twice) or the attempt was aborted.
+    """
+    db_path = settings.journal
+    command_id = command["command_id"]
+
+    if not claim_physical_command(db_path, command_id, command["command"]):
+        LOG.warning("Duplicate physical command blocked: %s", command_id)
+        return None
+
+    try:
+        outcome = asyncio.run(
+            execute(command, settings, env, db_path=db_path)
+        )
+    except PhysicalJournalError:
+        raise
+    except Exception as exc:
+        LOG.error("Physical command aborted: %s: %s",
+                  command_id, type(exc).__name__)
+        recover_interrupted_physical_operations(db_path)
+        return None
+
+    if not complete_physical_operation(
+        db_path, command_id, outcome.state, outcome.result, outcome.detail
+    ):
+        raise PhysicalJournalError("Result persistence failed")
+
+    LOG.info("Physical command %s: %s %s",
+             command_id, outcome.result, outcome.detail)
+
+    return {
+        "command_id": command_id,
+        "state": outcome.state,
+        "result": outcome.result,
+        "detail": outcome.detail,
+        "physical_execution": outcome.result == "physical_verified",
+    }
+
+
 def run_once(
     environ=None,
     fetch=fetch_physical_from_pi,
@@ -547,39 +591,11 @@ def run_once(
     results = []
 
     for command in commands:
-        command_id = command["command_id"]
-
-        if not claim_physical_command(db_path, command_id, command["command"]):
-            LOG.warning("Duplicate physical command blocked: %s", command_id)
-            continue
-
-        try:
-            outcome = asyncio.run(
-                execute(command, settings, env, db_path=db_path)
-            )
-        except PhysicalJournalError:
-            raise
-        except Exception as exc:
-            LOG.error("Physical command aborted: %s: %s",
-                      command_id, type(exc).__name__)
-            recover_interrupted_physical_operations(db_path)
-            continue
-
-        if not complete_physical_operation(
-            db_path, command_id, outcome.state, outcome.result, outcome.detail
-        ):
-            raise PhysicalJournalError("Result persistence failed")
-
-        LOG.info("Physical command %s: %s %s",
-                 command_id, outcome.result, outcome.detail)
-
-        results.append({
-            "command_id": command_id,
-            "state": outcome.state,
-            "result": outcome.result,
-            "detail": outcome.detail,
-            "physical_execution": outcome.result == "physical_verified",
-        })
+        result = process_physical_command(
+            command, settings, env, execute=execute,
+        )
+        if result is not None:
+            results.append(result)
 
     flush_physical_acknowledgements(
         settings, env, acknowledge=acknowledge, transaction=transaction,

@@ -19,7 +19,15 @@ class RetryableConnectionError(ConnectionError):
     """Connection failed before HTTP request transmission."""
 
 
+class ModemConnectionClosed(ConnectionError):
+    """The server closed the TCP connection and no data is left to read."""
+
+
 class ModemTCP:
+
+    # Pause between empty receive-buffer checks. Each check is a local
+    # AT command; a kept-open link polls faster to cut reply latency.
+    poll_interval = 1.0
 
     def __init__(self, modem):
         self.modem = modem
@@ -239,7 +247,14 @@ class ModemTCP:
                     available = int(match.group(1))
 
             if available is None:
+                if any(line.startswith("+IPCLOSE") for line in lines):
+                    raise ModemConnectionClosed("Server closed the connection")
                 raise RuntimeError(f"Invalid buffer reply: {lines}")
+
+            if not available and any(
+                line.startswith("+IPCLOSE") for line in lines
+            ):
+                raise ModemConnectionClosed("Server closed the connection")
 
             if available:
                 count = min(available, 750)
@@ -267,7 +282,7 @@ class ModemTCP:
 
                 raise RuntimeError("Missing hexadecimal payload")
 
-            time.sleep(1)
+            time.sleep(self.poll_interval)
 
         raise TimeoutError("No incoming TCP data")
 

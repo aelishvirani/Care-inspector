@@ -2,6 +2,12 @@
 # Install (or update) the Care-Inspector Pi services so they start at boot.
 #
 #   cd ~/Care-inspector && sudo sh collector/systemd/install-pi-services.sh
+#   cd ~/Care-inspector && sudo sh collector/systemd/install-pi-services.sh link
+#
+# Without an argument: three separate services (cloud heartbeat, telemetry,
+# physical Start/Stop worker), each opening its own connection per request.
+# With "link": one real-time service that does all three over one kept-open
+# connection (care-inspector-pi-link). Run again without "link" to go back.
 #
 # What it does, every step safe to repeat:
 #   1. Stops the three services; refuses while a manual `pi_run` is running.
@@ -11,8 +17,8 @@
 #      to /var/lib/care-inspector/physical, because the services cannot read
 #      /home. The journal is copied with SQLite's backup API, so unfinished
 #      commands and pending acknowledgements are kept. The old file stays.
-#   4. Installs the units and lock directory, enables and starts:
-#      cloud heartbeat, telemetry and the physical Start/Stop worker.
+#   4. Installs the units and lock directory, enables and starts the
+#      chosen services and disables the others.
 #
 # Printer writes still depend only on the flags in pi-cloud.env. Restarting
 # a service never restarts the printer and never re-sends a command.
@@ -33,7 +39,15 @@ STATE="$ROOT/var/lib/care-inspector"
 JOURNAL=/var/lib/care-inspector/physical/journal.sqlite3
 TARGETS=/etc/care-inspector/printer-targets.json
 UNIT_DIR="$ROOT/etc/systemd/system"
-UNITS="care-inspector-cloud-heartbeat care-inspector-pi-telemetry care-inspector-physical-commands"
+CLASSIC_UNITS="care-inspector-cloud-heartbeat care-inspector-pi-telemetry care-inspector-physical-commands"
+LINK_UNITS="care-inspector-pi-link"
+ALL_UNITS="$CLASSIC_UNITS $LINK_UNITS"
+
+case "${1:-classic}" in
+    classic) UNITS="$CLASSIC_UNITS"; OTHER_UNITS="$LINK_UNITS" ;;
+    link)    UNITS="$LINK_UNITS"; OTHER_UNITS="$CLASSIC_UNITS" ;;
+    *) echo "Usage: sudo sh $0 [link]" >&2; exit 2 ;;
+esac
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 step() { echo "==> $*"; }
@@ -53,7 +67,7 @@ set_setting() {
 }
 
 step "Stopping Care-Inspector services"
-for unit in $UNITS; do
+for unit in $ALL_UNITS; do
     "$SYSTEMCTL" stop "$unit.service" 2>/dev/null || true
 done
 if pgrep -f '^[^ ]*python[0-9.]* -m collector[.]pi_' >/dev/null 2>&1; then
@@ -127,7 +141,7 @@ fi
 
 step "Installing systemd units"
 install -d -m 0755 "$UNIT_DIR" "$ROOT/etc/tmpfiles.d"
-for unit in $UNITS; do
+for unit in $ALL_UNITS; do
     install -m 0644 "$SRC/collector/systemd/$unit.service" "$UNIT_DIR/$unit.service"
 done
 install -m 0644 "$SRC/collector/systemd/care-inspector.tmpfiles.conf" \
@@ -142,7 +156,10 @@ if [ -z "$ROOT" ]; then
 fi
 "$SYSTEMCTL" daemon-reload
 
-step "Enabling and starting services"
+step "Enabling and starting: $UNITS"
+for unit in $OTHER_UNITS; do
+    "$SYSTEMCTL" disable "$unit.service" 2>/dev/null || true
+done
 for unit in $UNITS; do
     "$SYSTEMCTL" enable --now "$unit.service"
 done
@@ -150,4 +167,8 @@ done
 echo
 echo "Installed. Printer writes: ENABLE_PHYSICAL_COMMANDS=$(setting CARE_INSPECTOR_ENABLE_PHYSICAL_COMMANDS)"
 echo "Check:  systemctl status 'care-inspector-*' --no-pager"
-echo "Logs:   journalctl -u care-inspector-physical-commands -f"
+if [ "$UNITS" = "$LINK_UNITS" ]; then
+    echo "Logs:   journalctl -u care-inspector-pi-link -f"
+else
+    echo "Logs:   journalctl -u care-inspector-physical-commands -f"
+fi

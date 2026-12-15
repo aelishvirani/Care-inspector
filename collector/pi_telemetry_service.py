@@ -64,6 +64,26 @@ def identify_single_printer(target: PrinterTarget, *, probe=probe_hitachi_modbus
     return inventory[0]["device_id"]
 
 
+async def read_printer_once(target: PrinterTarget, printer_id: str, *,
+                            build_driver=build_pi_driver, access) -> dict:
+    """One exclusive, read-only Modbus session: connect, read, disconnect."""
+    async with access():
+        driver = build_driver(target, printer_id=printer_id)
+
+        try:
+            if await driver.connect() is False:
+                raise ConnectionError("Printer unavailable")
+
+            reading = await driver.read_measurement()
+        finally:
+            await driver.disconnect()
+
+    if reading.get("device_id") != printer_id:
+        raise ValueError("Driver returned unexpected printer identity")
+
+    return reading
+
+
 async def monitor_one_printer(
     backend_url: str, target: PrinterTarget, printer_id: str,
     *, build_driver=build_pi_driver, send=send_from_pi,
@@ -85,19 +105,9 @@ async def monitor_one_printer(
 
     while not should_stop():
         try:
-            async with access():
-                driver = build_driver(target, printer_id=printer_id)
-
-                try:
-                    if await driver.connect() is False:
-                        raise ConnectionError("Printer unavailable")
-
-                    reading = await driver.read_measurement()
-                finally:
-                    await driver.disconnect()
-
-            if reading.get("device_id") != printer_id:
-                raise ValueError("Driver returned unexpected printer identity")
+            reading = await read_printer_once(
+                target, printer_id, build_driver=build_driver, access=access,
+            )
 
             if should_stop():
                 break

@@ -61,7 +61,9 @@ UX_ACTIVE_OBSERVED = 0x0031
 UX_FAULT = 0x004B
 UX_NO_WARNING = 0x0030
 
-READBACK_POLL_SECONDS = 2.0
+# Readback after a write. The printer lock is released between polls so
+# telemetry keeps reporting (otherwise the dashboard shows a false OFFLINE).
+READBACK_POLL_SECONDS = 5.0
 PRINTER_LOCK_TIMEOUT_SECONDS = 30
 
 
@@ -307,47 +309,49 @@ async def verify_printer_for_command(
 
 
 async def verify_operation_result(
-    driver, operation, commissioning,
+    read_status, operation, commissioning,
     *, sleep=asyncio.sleep, monotonic=time.monotonic,
 ):
-    """Read back the printer state after an accepted write. Never re-sends."""
+    """Read back the printer state after an accepted write. Never re-sends.
+
+    read_status() opens its own short printer session for each poll.
+    """
     targets = (
         {UX_STOPPED} if operation == "stop"
         else set(commissioning.ready_statuses)
     )
     deadline = monotonic() + commissioning.verify_seconds
+    code = None
 
     while True:
         await sleep(READBACK_POLL_SECONDS)
 
         try:
-            status = await read_operation_status(
-                driver, commissioning.ready_statuses
-            )
-        except Exception:
-            return PhysicalOutcome(
-                "uncertain", "physical_accepted_unverified",
-                "readback_failed",
-            )
+            status = await read_status()
+        except Exception as exc:
+            LOG.warning("Readback poll failed: %s", type(exc).__name__)
+            status = None
 
-        code = status["operation_status_raw"]
+        if status is not None:
+            code = status["operation_status_raw"]
 
-        if status["online"] and code in targets:
-            return PhysicalOutcome(
-                "completed", "physical_verified",
-                f"{'stopped' if operation == 'stop' else 'ready'}_{code:04x}",
-            )
+            if status["online"] and code in targets:
+                return PhysicalOutcome(
+                    "completed", "physical_verified",
+                    f"{'stopped' if operation == 'stop' else 'ready'}_{code:04x}",
+                )
 
-        if code == UX_FAULT:
-            return PhysicalOutcome(
-                "uncertain", "physical_accepted_unverified",
-                "fault_after_write",
-            )
+            if code == UX_FAULT:
+                return PhysicalOutcome(
+                    "uncertain", "physical_accepted_unverified",
+                    "fault_after_write",
+                )
 
         if monotonic() >= deadline:
             return PhysicalOutcome(
                 "uncertain", "physical_accepted_unverified",
-                f"readback_timeout_{code:04x}",
+                "readback_failed" if code is None
+                else f"readback_timeout_{code:04x}",
             )
 
 
@@ -416,13 +420,27 @@ async def _execute_session(
                 "uncertain", "physical_uncertain", "write_response_lost"
             )
 
-        return await verify_operation_result(
-            driver, operation, commissioning,
-            sleep=sleep, monotonic=monotonic,
-        )
+        # Written. Verification runs after the lock is released.
+        return None
 
     finally:
         await driver.disconnect()
+
+
+async def _read_status_session(
+    target, settings, commissioning, environ, *, build_driver, access,
+):
+    """One short, exclusive, read-only printer session for a readback poll."""
+    async with access(environ, timeout=PRINTER_LOCK_TIMEOUT_SECONDS):
+        driver = build_driver(target, printer_id=settings.device_id)
+        try:
+            if await driver.connect() is not True:
+                raise ConnectionError("Printer unavailable for readback")
+            return await read_operation_status(
+                driver, commissioning.ready_statuses
+            )
+        finally:
+            await driver.disconnect()
 
 
 async def execute_physical_command(
@@ -463,10 +481,21 @@ async def execute_physical_command(
         except Exception:
             return rejected("printer_access_busy")
 
-        return await _execute_session(
+        outcome = await _execute_session(
             command, operation, target, settings, commissioning, db_path,
             build_driver=build_driver, sleep=sleep, monotonic=monotonic,
         )
+
+    if outcome is not None:
+        return outcome
+
+    return await verify_operation_result(
+        lambda: _read_status_session(
+            target, settings, commissioning, environ,
+            build_driver=build_driver, access=access,
+        ),
+        operation, commissioning, sleep=sleep, monotonic=monotonic,
+    )
 
 
 def flush_physical_acknowledgements(

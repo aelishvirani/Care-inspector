@@ -367,6 +367,76 @@ class PhysicalExecutionTests(unittest.TestCase):
         self.assertEqual(outcome.detail, "fault_after_write")
         self.assertEqual(outcome.state, "uncertain")
 
+    def test_printer_lock_released_while_waiting_for_readback(self):
+        # Telemetry must be able to read during verification, otherwise the
+        # dashboard reports a false OFFLINE during a slow jet start.
+        h = self.harness(FakeUxModbus(transition_reads=4))
+        held = {"now": False, "sessions": 0}
+
+        @asynccontextmanager
+        async def tracking(environ=None, timeout=0):
+            self.assertFalse(held["now"])
+            held["now"] = True
+            held["sessions"] += 1
+            try:
+                yield
+            finally:
+                held["now"] = False
+
+        async def sleep(seconds):
+            self.assertFalse(held["now"], "printer lock held during wait")
+            await h.clock.sleep(seconds)
+
+        settings = worker.load_physical_settings(h.env)
+        command = physical_command("physical_start")
+        claim_physical_command(
+            settings.journal, command["command_id"], command["command"]
+        )
+        outcome = asyncio.run(worker.execute_physical_command(
+            command, settings, h.env, db_path=settings.journal,
+            get_target=lambda url, env: TARGET,
+            build_driver=h.build_driver, access=tracking,
+            sleep=sleep, monotonic=h.clock.monotonic,
+        ))
+        self.assertEqual(outcome.result, "physical_verified")
+        self.assertGreaterEqual(held["sessions"], 3)
+        self.assertEqual(len(h.printer.writes), 1)
+
+    def test_failed_readback_poll_is_retried_without_resending(self):
+        printer = FakeUxModbus()
+        connects = {"n": 0}
+        real_connect = printer.connect
+
+        async def flaky_connect():
+            connects["n"] += 1
+            if connects["n"] == 2:
+                raise ConnectionError("printer busy")
+            return await real_connect()
+
+        printer.connect = flaky_connect
+        h = self.harness(printer)
+        outcome = h.run(physical_command("physical_start"))
+        self.assertEqual(outcome.result, "physical_verified")
+        self.assertEqual(len(printer.writes), 1)
+
+    def test_unreadable_printer_after_write_is_accepted_unverified(self):
+        printer = FakeUxModbus()
+        connects = {"n": 0}
+        real_connect = printer.connect
+
+        async def dead_after_write():
+            connects["n"] += 1
+            if connects["n"] > 1:
+                raise ConnectionError("gone")
+            return await real_connect()
+
+        printer.connect = dead_after_write
+        h = self.harness(printer)
+        outcome = h.run(physical_command("physical_start"))
+        self.assertEqual(outcome, ("uncertain", "physical_accepted_unverified",
+                                   "readback_failed"))
+        self.assertEqual(len(printer.writes), 1)
+
     def test_busy_printer_lock_rejects_without_connecting(self):
         h = self.harness()
 

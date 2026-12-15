@@ -183,5 +183,38 @@ class SIM7028HTTPSTests(unittest.TestCase):
                 )
 
 
+
+
+class HttpResponseParsingTests(unittest.TestCase):
+
+    def test_complete_response(self):
+        from collector.transports.sim7028_https import parse_http_response
+        body = b'{"ok": true}'
+        response = (
+            b"HTTP/1.1 200 OK\r\nContent-Length: "
+            + str(len(body)).encode() + b"\r\n\r\n" + body
+        )
+        self.assertEqual(parse_http_response(response), (200, {"ok": True}))
+
+    def test_cut_off_response_is_connection_error(self):
+        from collector.transports.sim7028_https import parse_http_response
+        for response in (
+            b"HTTP/1.1 200 OK\r\nConte",
+            b"",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"ok\"",
+            b"HTTP/1.1 200 OK\r\n\r\nnot json",
+        ):
+            with self.subTest(response=response):
+                with self.assertRaises(ConnectionError):
+                    parse_http_response(response)
+
+    def test_cloudflare_html_error_keeps_status(self):
+        from collector.transports.sim7028_https import parse_http_response
+        self.assertEqual(
+            parse_http_response(b"HTTP/1.1 530 \r\n\r\n<html>error</html>"),
+            (530, {}),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

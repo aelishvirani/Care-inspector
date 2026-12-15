@@ -390,10 +390,7 @@ def _post_json_once(host, ip, path, payload, port="/dev/ttyACM0"):
                 except ssl.SSLZeroReturnError:
                     break
 
-            header, body = bytes(response).split(b"\r\n\r\n", 1)
-            status = int(header.splitlines()[0].split()[1])
-
-            return status, json.loads(body)
+            return parse_http_response(bytes(response))
 
         except ssl.SSLError:
             raise
@@ -411,6 +408,38 @@ def _post_json_once(host, ip, path, payload, port="/dev/ttyACM0"):
             tcp.close()
 
 
+
+
+def parse_http_response(response):
+    """Parse a complete HTTP response; a cut-off one is a network fault.
+
+    The request was already sent, so callers must not resend it blindly:
+    ConnectionError lets each service apply its own recovery policy.
+    """
+    if b"\r\n\r\n" not in response:
+        raise ConnectionError(
+            f"Incomplete HTTPS response ({len(response)} bytes)"
+        )
+
+    header, body = response.split(b"\r\n\r\n", 1)
+
+    try:
+        status = int(header.splitlines()[0].split()[1])
+    except (IndexError, ValueError):
+        raise ConnectionError("Invalid HTTPS status line")
+
+    match = re.search(rb"(?im)^content-length:\s*(\d+)", header)
+
+    if match and len(body) < int(match.group(1)):
+        raise ConnectionError("Incomplete HTTPS response body")
+
+    try:
+        return status, json.loads(body)
+    except ValueError:
+        # Cloudflare returns HTML for 5xx tunnel errors.
+        if status >= 500:
+            return status, {}
+        raise ConnectionError("Invalid HTTPS response body")
 
 
 def post_json(

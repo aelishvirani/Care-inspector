@@ -12,7 +12,7 @@ import ipaddress
 # arrives within seconds; a stalled connection is dropped after this long so
 # it does not hold the shared modem lock for minutes (handshake stalls are
 # retried, a POST that was already sent is never re-sent).
-RECEIVE_TIMEOUT_SECONDS = 60
+RECEIVE_TIMEOUT_SECONDS = 30
 
 
 class RetryableConnectionError(ConnectionError):

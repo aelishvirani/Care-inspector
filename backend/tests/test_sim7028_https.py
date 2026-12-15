@@ -101,7 +101,7 @@ class SIM7028HTTPSTests(unittest.TestCase):
             tcp.ensure_network()
             self.assertEqual(command.call_count, 5)
 
-    def test_stalled_receive_gives_up_after_sixty_seconds(self):
+    def test_stalled_receive_gives_up_after_thirty_seconds(self):
         from collector.transports import sim7028_https
 
         tcp = ModemTCP(MagicMock())
@@ -118,9 +118,9 @@ class SIM7028HTTPSTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 tcp.receive()
 
-        self.assertEqual(sim7028_https.RECEIVE_TIMEOUT_SECONDS, 60)
-        self.assertGreaterEqual(clock["now"] - 1000.0, 60)
-        self.assertLess(clock["now"] - 1000.0, 62)
+        self.assertEqual(sim7028_https.RECEIVE_TIMEOUT_SECONDS, 30)
+        self.assertGreaterEqual(clock["now"] - 1000.0, 30)
+        self.assertLess(clock["now"] - 1000.0, 32)
 
     def test_network_registration_denied(self):
         tcp = ModemTCP(MagicMock())

@@ -1,0 +1,381 @@
+"""Kept-open Pi link: signed exchanges, chained nonces, command wait."""
+
+import base64
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+from uuid import uuid4
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+
+from backend.app import (
+    pi_cloud_auth_api,
+    pi_command_delivery_api,
+    pi_commands_api,
+    pi_link_api,
+)
+from backend.app.auth import get_current_user
+from backend.app.models import Device, Measurement, User
+from backend.app.pi_cloud_challenges import PiCloudChallenge
+from backend.app.pi_command_crypto import physical_ack_message
+from backend.app.pi_command_queue import PiQueuedCommand
+from backend.app.pi_heartbeat import PiHeartbeat
+from backend.tests.test_pi_telemetry import PiTelemetryTests
+from collector.pi_link_client import LinkClient, confirmed_acknowledgements
+
+
+class PiLinkTests(unittest.TestCase):
+
+    def setUp(self):
+        fixture = PiTelemetryTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+
+        self.session = fixture.session
+        self.key = fixture.key
+        self.hardware_id = fixture.hardware_id
+        self.device_id = fixture.device_id
+        self.challenge = fixture.challenge
+
+        PiQueuedCommand.__table__.create(fixture.engine)
+        PiHeartbeat.__table__.create(fixture.engine)
+
+        for module in (
+            pi_cloud_auth_api, pi_commands_api,
+            pi_command_delivery_api, pi_link_api,
+        ):
+            p = patch.object(module, "SessionLocal", self.session)
+            p.start()
+            self.addCleanup(p.stop)
+
+        env = patch.dict("os.environ", {
+            "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_QUEUE": "1",
+            "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_DELIVERY": "1",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+        self.user = User(
+            email="technician@example.invalid", role="TECHNICIAN",
+            customer_id=42, active=True,
+        )
+
+        with self.session() as db:
+            device = db.get(Device, self.device_id)
+            device.online = True
+            device.status = "stopped"
+            db.commit()
+
+        app = FastAPI()
+        for module in (
+            pi_cloud_auth_api, pi_commands_api,
+            pi_command_delivery_api, pi_link_api,
+        ):
+            app.include_router(module.router)
+        app.dependency_overrides[get_current_user] = lambda: self.user
+
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+
+        self.paths = []
+        self.link = LinkClient(self.hardware_id, self.key, self.post)
+
+    def post(self, path, payload, timeout):
+        self.paths.append(path)
+        response = self.client.post(path, json=payload)
+        return response.status_code, response.json()
+
+    def reading(self, **overrides):
+        base = {
+            "device_id": self.device_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "status": "stopped",
+            "print_count": 7,
+            "temperature_c": 24.0,
+            "pressure_mpa": 0.0,
+            "ink_level_percent": None,
+            "makeup_level_percent": None,
+        }
+        return dict(base, **overrides)
+
+    def queue(self, operation="start"):
+        response = self.client.post(
+            f"/api/secure/pi-commands/{self.device_id}/physical/{operation}"
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        return response.json()["command_id"]
+
+    def command_state(self, command_id):
+        with self.session() as db:
+            return db.get(PiQueuedCommand, command_id).state
+
+    # --- authentication -------------------------------------------------
+
+    def test_exchange_stores_reading_and_chains_nonce(self):
+        first = self.link.exchange(reading=self.reading())
+
+        self.assertEqual(first["telemetry"], "stored")
+        self.assertEqual(first["commands"], [])
+        self.assertIsNotNone(self.link.challenge)
+
+        self.link.exchange(reading=self.reading(print_count=8))
+
+        # One challenge for the connection, then only exchanges.
+        self.assertEqual(self.paths, [
+            "/api/pi-auth/challenge",
+            "/api/pi-link/exchange",
+            "/api/pi-link/exchange",
+        ])
+
+        with self.session() as db:
+            self.assertEqual(
+                db.scalar(select(func.count()).select_from(Measurement)), 2
+            )
+            self.assertIsNotNone(db.get(PiHeartbeat, self.hardware_id))
+            self.assertTrue(db.get(Device, self.device_id).online)
+
+    def test_used_nonce_is_refused(self):
+        self.link.exchange()
+        used = dict(self.link.challenge)
+        self.link.exchange()
+
+        self.link.challenge = used
+        with self.assertRaises(ConnectionError):
+            self.link.exchange()
+
+    def test_wrong_key_refused_and_nonce_consumed(self):
+        cid, nonce = self.challenge()
+        intruder = LinkClient(
+            self.hardware_id, Ed25519PrivateKey.generate(), self.post,
+        )
+        intruder.challenge = {"challenge_id": cid, "nonce_b64": nonce}
+
+        with self.assertRaises(PermissionError):
+            intruder.exchange()
+
+        with self.session() as db:
+            self.assertEqual(db.get(PiCloudChallenge, cid).state, "rejected")
+
+    def test_reading_changed_after_signing_refused(self):
+        cid, nonce = self.challenge()
+        self.link.challenge = {"challenge_id": cid, "nonce_b64": nonce}
+
+        original = self.post
+
+        def tamper(path, payload, timeout):
+            if path == "/api/pi-link/exchange":
+                payload["measurement"]["temperature_c"] = 99.0
+            return original(path, payload, timeout)
+
+        self.link.post = tamper
+
+        with self.assertRaises(PermissionError):
+            self.link.exchange(reading=self.reading())
+
+        with self.session() as db:
+            self.assertEqual(
+                db.scalar(select(func.count()).select_from(Measurement)), 0
+            )
+
+    def test_late_reading_does_not_break_the_link(self):
+        late = self.reading(
+            timestamp=(
+                datetime.now(timezone.utc) - timedelta(seconds=300)
+            ).isoformat()
+        )
+        reply = self.link.exchange(reading=late)
+        self.assertEqual(reply["telemetry"], "stale")
+        self.assertIsNotNone(self.link.challenge)
+
+    # --- commands -------------------------------------------------------
+
+    def test_command_delivered_only_when_requested(self):
+        command_id = self.queue("start")
+
+        self.assertEqual(self.link.exchange()["commands"], [])
+        self.assertEqual(self.command_state(command_id), "queued")
+
+        commands = self.link.exchange(physical=True)["commands"]
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0]["command_id"], command_id)
+        self.assertEqual(commands[0]["command"], "physical_start")
+        self.assertFalse(commands[0]["physical_execution"])
+        self.assertEqual(self.command_state(command_id), "delivered")
+
+    def test_backend_switch_still_blocks_delivery(self):
+        command_id = self.queue("start")
+
+        with patch.dict("os.environ", {
+            "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_DELIVERY": "0",
+        }):
+            reply = self.link.exchange(physical=True)
+
+        self.assertEqual(reply["commands"], [])
+        self.assertFalse(reply["physical_delivery"])
+        self.assertEqual(self.command_state(command_id), "queued")
+
+    def test_waiting_exchange_returns_as_soon_as_command_is_queued(self):
+        self.link.exchange()
+        queued = {}
+
+        def click_later():
+            time.sleep(0.6)
+            queued["id"] = self.queue("stop")
+
+        clicker = threading.Thread(target=click_later)
+        clicker.start()
+        started = time.monotonic()
+        reply = self.link.exchange(wait_seconds=10, physical=True)
+        elapsed = time.monotonic() - started
+        clicker.join()
+
+        self.assertEqual(
+            [c["command_id"] for c in reply["commands"]], [queued["id"]]
+        )
+        self.assertLess(elapsed, 3)
+
+    def test_waiting_exchange_without_command_returns_after_wait(self):
+        started = time.monotonic()
+        reply = self.link.exchange(wait_seconds=1, physical=True)
+        self.assertEqual(reply["commands"], [])
+        self.assertGreaterEqual(time.monotonic() - started, 0.9)
+
+    def test_lost_reply_command_is_sent_again(self):
+        command_id = self.queue("start")
+        self.link.exchange(physical=True)  # reply "lost" on the way back
+
+        self.link.reset()
+        again = self.link.exchange(physical=True)["commands"]
+        self.assertEqual([c["command_id"] for c in again], [command_id])
+        self.assertEqual(self.command_state(command_id), "delivered")
+
+    def test_uncertain_command_blocks_the_next(self):
+        first = self.queue("start")
+        self.link.exchange(physical=True)
+        ack = [(first, "physical_uncertain", "write_response_lost")]
+        self.link.exchange(acks=ack, physical=True)
+        self.assertEqual(self.command_state(first), "uncertain")
+
+        self.queue("stop")
+        self.assertEqual(self.link.exchange(physical=True)["commands"], [])
+
+    # --- results --------------------------------------------------------
+
+    def test_verified_start_result_shows_ready_at_once(self):
+        command_id = self.queue("start")
+        self.link.exchange(physical=True)
+
+        acks = [(command_id, "physical_verified", "ready_0031")]
+        reply = self.link.exchange(acks=acks, physical=True)
+
+        confirmed, refused = confirmed_acknowledgements(acks, reply["acks"])
+        self.assertEqual(confirmed, [command_id])
+        self.assertEqual(refused, [])
+        self.assertEqual(self.command_state(command_id), "completed")
+
+        with self.session() as db:
+            self.assertEqual(db.get(Device, self.device_id).status, "ready")
+
+        # Repeated after a lost reply: same answer, nothing changes.
+        again = self.link.exchange(acks=acks)
+        self.assertEqual(
+            confirmed_acknowledgements(acks, again["acks"])[0], [command_id]
+        )
+
+    def test_result_is_applied_before_the_older_reading(self):
+        command_id = self.queue("stop")
+        self.link.exchange(physical=True)
+
+        acks = [(command_id, "physical_already_in_state", "already_stopped")]
+        self.link.exchange(
+            reading=self.reading(status="ready"), acks=acks,
+        )
+
+        with self.session() as db:
+            self.assertEqual(db.get(Device, self.device_id).status, "stopped")
+
+    def test_unverified_result_does_not_change_status(self):
+        command_id = self.queue("start")
+        self.link.exchange(physical=True)
+
+        acks = [(command_id, "physical_accepted_unverified",
+                 "readback_timeout_0030")]
+        self.link.exchange(acks=acks)
+
+        with self.session() as db:
+            self.assertEqual(
+                db.get(Device, self.device_id).status, "stopped"
+            )
+
+    def test_unknown_result_reported_without_breaking_exchange(self):
+        acks = [(str(uuid4()), "physical_verified", "ready_0031")]
+        reply = self.link.exchange(reading=self.reading(), acks=acks)
+
+        self.assertEqual(reply["telemetry"], "stored")
+        confirmed, refused = confirmed_acknowledgements(acks, reply["acks"])
+        self.assertEqual(confirmed, [])
+        self.assertEqual(refused, [(acks[0][0], "Command unavailable")])
+
+    def test_classic_acknowledgement_also_shows_status(self):
+        command_id = self.queue("stop")
+        with self.session() as db:
+            device = db.get(Device, self.device_id)
+            device.status = "ready"
+            db.commit()
+        self.link.exchange(physical=True)
+
+        cid, nonce = self.challenge()
+        signature = self.key.sign(physical_ack_message(
+            cid, self.hardware_id, nonce, command_id,
+            "physical_verified", "stopped_0030",
+        ))
+        response = self.client.post("/api/pi-commands/physical/ack", json={
+            "hardware_id": self.hardware_id, "challenge_id": cid,
+            "command_id": command_id, "result": "physical_verified",
+            "detail": "stopped_0030",
+            "signature_b64": base64.b64encode(signature).decode(),
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+
+        with self.session() as db:
+            self.assertEqual(db.get(Device, self.device_id).status, "stopped")
+
+
+class LinkCryptoMirrorTests(unittest.TestCase):
+
+    def test_backend_and_pi_sign_the_same_bytes(self):
+        from backend.app.pi_link_crypto import link_exchange_message as server
+        from collector.pi_link_crypto import link_exchange_message as pi
+
+        args = (
+            str(uuid4()), "pi-00000000abcdef12",
+            base64.b64encode(bytes(32)).decode(),
+        )
+        kwargs = dict(
+            measurement_digest=bytes(range(32)),
+            acks=[(str(uuid4()), "physical_verified", "ready_0031"),
+                  (str(uuid4()), "physical_rejected", "")],
+            wait_seconds=8, physical=True,
+        )
+        self.assertEqual(server(*args, **kwargs), pi(*args, **kwargs))
+
+    def test_ack_fields_cannot_smuggle_separators(self):
+        from collector.pi_link_crypto import link_exchange_message
+
+        with self.assertRaises(ValueError):
+            link_exchange_message(
+                str(uuid4()), "pi-00000000abcdef12",
+                base64.b64encode(bytes(32)).decode(),
+                measurement_digest=None,
+                acks=[(str(uuid4()), "physical_verified", "a\x01b")],
+                wait_seconds=0, physical=False,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

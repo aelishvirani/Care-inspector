@@ -573,14 +573,14 @@ def acknowledge_simulation_command(request: CommandAckProof):
             "physical_execution": False,
         }
 
-
-
 import os
 
 from .pi_command_crypto import (
     physical_fetch_message,
     physical_ack_message,
 )
+
+PHYSICAL_COMMANDS = ("physical_start", "physical_stop")
 
 
 def physical_delivery_enabled():
@@ -590,6 +590,120 @@ def physical_delivery_enabled():
             "0",
         ) == "1"
     )
+
+
+def _physical_delivery(command):
+    return {
+        "command_id": command.command_id,
+        "device_id": command.device_id,
+        "command": command.command,
+        "expires_at": aware(command.expires_at).isoformat(),
+        "physical_execution": False,
+        "mode": "physical",
+    }
+
+
+def claim_physical_commands(db, pi, now, *, redeliver=False):
+    """Hand at most one physical command to this Pi (caller commits).
+
+    With redeliver=True, a command already delivered to this Pi but not yet
+    acknowledged is sent again (a lost response). That is safe: the Pi's
+    journal refuses a command_id it has already claimed, and rejects an
+    expired one before anything is transmitted to the printer.
+    """
+    db.execute(
+        update(PiQueuedCommand)
+        .execution_options(synchronize_session=False)
+        .where(
+            PiQueuedCommand.hardware_id == pi.hardware_id,
+            PiQueuedCommand.state == "queued",
+            PiQueuedCommand.expires_at <= now,
+        )
+        .values(state="expired")
+    )
+
+    if redeliver:
+        delivered = db.scalars(
+            select(PiQueuedCommand)
+            .where(
+                PiQueuedCommand.hardware_id == pi.hardware_id,
+                PiQueuedCommand.command.in_(PHYSICAL_COMMANDS),
+                PiQueuedCommand.state == "delivered",
+            )
+            .order_by(PiQueuedCommand.created_at)
+            .limit(1)
+        ).first()
+
+        if delivered is not None:
+            return [_physical_delivery(delivered)]
+
+    # One physical operation at a time: an unresolved one blocks the rest.
+    unresolved = db.scalar(
+        select(PiQueuedCommand.command_id)
+        .where(
+            PiQueuedCommand.hardware_id == pi.hardware_id,
+            PiQueuedCommand.command.in_(PHYSICAL_COMMANDS),
+            PiQueuedCommand.state.in_(
+                ["delivered", "uncertain"]
+            ),
+        )
+        .limit(1)
+    )
+
+    if unresolved is not None:
+        return []
+
+    commands = db.scalars(
+        select(PiQueuedCommand)
+        .where(
+            PiQueuedCommand.hardware_id == pi.hardware_id,
+            PiQueuedCommand.state == "queued",
+            PiQueuedCommand.command.in_(PHYSICAL_COMMANDS),
+            PiQueuedCommand.expires_at > now,
+        )
+        .order_by(PiQueuedCommand.created_at)
+        .limit(1)
+    ).all()
+
+    delivered = []
+
+    for command in commands:
+        link = db.get(
+            PrinterDiscoveryLink, command.device_id
+        )
+        device = db.get(Device, command.device_id)
+
+        if (
+            link is None
+            or link.collector_id
+            != collector_id_for_pi(pi.hardware_id)
+            or device is None
+            or device.customer_id is None
+            or not device.online
+        ):
+            continue
+
+        claimed = db.execute(
+            update(PiQueuedCommand)
+            .execution_options(synchronize_session=False)
+            .where(
+                PiQueuedCommand.command_id
+                == command.command_id,
+                PiQueuedCommand.state == "queued",
+                PiQueuedCommand.expires_at > now,
+            )
+            .values(
+                state="delivered",
+                delivered_at=now,
+            )
+        )
+
+        if claimed.rowcount != 1:
+            continue
+
+        delivered.append(_physical_delivery(command))
+
+    return delivered
 
 
 @router.post("/physical/fetch")
@@ -661,97 +775,7 @@ def fetch_physical_commands(request: CommandFetchProof):
             db.rollback()
             raise HTTPException(409, "Challenge unavailable")
 
-        db.execute(
-            update(PiQueuedCommand)
-            .execution_options(synchronize_session=False)
-            .where(
-                PiQueuedCommand.hardware_id == pi.hardware_id,
-                PiQueuedCommand.state == "queued",
-                PiQueuedCommand.expires_at <= now,
-            )
-            .values(state="expired")
-        )
-
-        unresolved = db.scalar(
-            select(PiQueuedCommand.command_id)
-            .where(
-                PiQueuedCommand.hardware_id == pi.hardware_id,
-                PiQueuedCommand.command.in_(
-                    ["physical_start", "physical_stop"]
-                ),
-                PiQueuedCommand.state.in_(
-                    ["delivered", "uncertain"]
-                ),
-            )
-            .limit(1)
-        )
-
-        if unresolved is not None:
-            db.commit()
-            return {
-                "hardware_id": pi.hardware_id,
-                "commands": [],
-                "mode": "physical",
-            }
-
-        commands = db.scalars(
-            select(PiQueuedCommand)
-            .where(
-                PiQueuedCommand.hardware_id == pi.hardware_id,
-                PiQueuedCommand.state == "queued",
-                PiQueuedCommand.command.in_(["physical_start", "physical_stop"]),
-                PiQueuedCommand.expires_at > now,
-            )
-            .order_by(PiQueuedCommand.created_at)
-            .limit(1)
-        ).all()
-
-        delivered = []
-
-        for command in commands:
-            link = db.get(
-                PrinterDiscoveryLink, command.device_id
-            )
-            device = db.get(Device, command.device_id)
-
-            if (
-                link is None
-                or link.collector_id
-                != collector_id_for_pi(pi.hardware_id)
-                or device is None
-                or device.customer_id is None
-                or not device.online
-            ):
-                continue
-
-            claimed = db.execute(
-                update(PiQueuedCommand)
-            .execution_options(synchronize_session=False)
-                .where(
-                    PiQueuedCommand.command_id
-                    == command.command_id,
-                    PiQueuedCommand.state == "queued",
-                    PiQueuedCommand.expires_at > now,
-                )
-                .values(
-                    state="delivered",
-                    delivered_at=now,
-                )
-            )
-
-            if claimed.rowcount != 1:
-                continue
-
-            delivered.append({
-                "command_id": command.command_id,
-                "device_id": command.device_id,
-                "command": command.command,
-                "expires_at": aware(
-                    command.expires_at
-                ).isoformat(),
-                "physical_execution": False,
-                "mode": "physical",
-            })
+        delivered = claim_physical_commands(db, pi, now)
 
         db.commit()
 
@@ -768,21 +792,120 @@ class PhysicalAckProof(CommandAckProof):
     )
 
 
-@router.post("/physical/ack")
-def acknowledge_physical_command(request: PhysicalAckProof):
+# Printer state the Pi read back for a confirmed physical result.
+CONFIRMED_STATUS = {
+    "physical_start": "ready",
+    "physical_stop": "stopped",
+}
+
+
+def _show_confirmed_status(db, command, result):
+    """Show the read-back state at once instead of after the next reading."""
+    if result not in {"physical_verified", "physical_already_in_state"}:
+        return
+
+    device = db.get(Device, command.device_id)
+
+    if device is not None:
+        device.status = CONFIRMED_STATUS[command.command]
+
+
+def lookup_physical_command(db, pi, command_id):
+    command = db.get(PiQueuedCommand, command_id)
+
+    if (
+        command is None
+        or command.hardware_id != pi.hardware_id
+        or command.command not in PHYSICAL_COMMANDS
+    ):
+        raise HTTPException(404, "Command unavailable")
+
+    return command
+
+
+def apply_physical_result(db, pi, command, result, detail, now):
+    """Record a verified-signature physical result (caller commits).
+
+    Raises HTTPException without changing anything when it cannot apply.
+    """
     from .pi_command_queue import (
         PHYSICAL_OUTCOMES,
         physical_result_message,
     )
 
+    outcome = PHYSICAL_OUTCOMES[result]["state"]
+    executed = result == "physical_verified"
+    message = physical_result_message(result, detail)
+
+    # Repeated acknowledgement after a lost response.
+    if command.state == outcome and (
+        command.result_message == message
+        or command.result_message == result
+    ):
+        return {
+            "command_id": command.command_id,
+            "state": outcome,
+            "result": result.removeprefix("physical_"),
+            "physical_execution": executed,
+        }
+
+    # Administrator already resolved it: keep the Pi's late evidence.
+    if command.state == "resolved":
+        if command.result_message in (None, "resolved"):
+            db.execute(
+                update(PiQueuedCommand)
+                .execution_options(synchronize_session=False)
+                .where(
+                    PiQueuedCommand.command_id
+                    == command.command_id,
+                    PiQueuedCommand.state == "resolved",
+                )
+                .values(result_message="resolved:" + message)
+            )
+
+        return {
+            "command_id": command.command_id,
+            "state": "resolved",
+            "result": result.removeprefix("physical_"),
+            "physical_execution": False,
+        }
+
+    completed = db.execute(
+        update(PiQueuedCommand)
+        .execution_options(synchronize_session=False)
+        .where(
+            PiQueuedCommand.command_id
+            == command.command_id,
+            PiQueuedCommand.hardware_id == pi.hardware_id,
+            PiQueuedCommand.state == "delivered",
+            PiQueuedCommand.command.in_(PHYSICAL_COMMANDS),
+        )
+        .values(
+            state=outcome,
+            completed_at=now,
+            result_message=message,
+        )
+    )
+
+    if completed.rowcount != 1:
+        raise HTTPException(409, "Command not delivered")
+
+    _show_confirmed_status(db, command, result)
+
+    return {
+        "command_id": command.command_id,
+        "state": outcome,
+        "result": result.removeprefix("physical_"),
+        "physical_execution": executed,
+    }
+
+
+@router.post("/physical/ack")
+def acknowledge_physical_command(request: PhysicalAckProof):
+    from .pi_command_queue import PHYSICAL_OUTCOMES
+
     if request.result not in PHYSICAL_OUTCOMES:
         raise HTTPException(400, "Unsupported command result")
-
-    outcome = PHYSICAL_OUTCOMES[request.result]["state"]
-    executed = request.result == "physical_verified"
-    message = physical_result_message(
-        request.result, request.detail
-    )
 
     with SessionLocal() as db:
         now = datetime.now(timezone.utc)
@@ -833,16 +956,7 @@ def acknowledge_physical_command(request: PhysicalAckProof):
         except (InvalidSignature, ValueError, UnicodeError):
             raise HTTPException(403, "Invalid acknowledgement")
 
-        command = db.get(
-            PiQueuedCommand, request.command_id
-        )
-
-        if (
-            command is None
-            or command.hardware_id != pi.hardware_id
-            or command.command not in {"physical_start", "physical_stop"}
-        ):
-            raise HTTPException(404, "Command unavailable")
+        command = lookup_physical_command(db, pi, request.command_id)
 
         consumed = db.execute(
             update(PiCloudChallenge)
@@ -860,67 +974,13 @@ def acknowledge_physical_command(request: PhysicalAckProof):
             db.rollback()
             raise HTTPException(409, "Challenge unavailable")
 
-        # Repeated acknowledgement after a lost response.
-        if command.state == outcome and (
-            command.result_message == message
-            or command.result_message == request.result
-        ):
-            db.commit()
-            return {
-                "command_id": request.command_id,
-                "state": outcome,
-                "result": request.result.removeprefix("physical_"),
-                "physical_execution": executed,
-            }
-
-        # Administrator already resolved it: keep the Pi's late evidence.
-        if command.state == "resolved":
-            if command.result_message in (None, "resolved"):
-                db.execute(
-                    update(PiQueuedCommand)
-                    .execution_options(synchronize_session=False)
-                    .where(
-                        PiQueuedCommand.command_id
-                        == request.command_id,
-                        PiQueuedCommand.state == "resolved",
-                    )
-                    .values(result_message="resolved:" + message)
-                )
-
-            db.commit()
-            return {
-                "command_id": request.command_id,
-                "state": "resolved",
-                "result": request.result.removeprefix("physical_"),
-                "physical_execution": False,
-            }
-
-        completed = db.execute(
-            update(PiQueuedCommand)
-            .execution_options(synchronize_session=False)
-            .where(
-                PiQueuedCommand.command_id
-                == request.command_id,
-                PiQueuedCommand.hardware_id == pi.hardware_id,
-                PiQueuedCommand.state == "delivered",
-                PiQueuedCommand.command.in_(["physical_start", "physical_stop"]),
+        try:
+            response = apply_physical_result(
+                db, pi, command, request.result, request.detail, now
             )
-            .values(
-                state=outcome,
-                completed_at=now,
-                result_message=message,
-            )
-        )
-
-        if completed.rowcount != 1:
+        except HTTPException:
             db.rollback()
-            raise HTTPException(409, "Command not delivered")
+            raise
 
         db.commit()
-
-        return {
-            "command_id": request.command_id,
-            "state": outcome,
-            "result": request.result.removeprefix("physical_"),
-            "physical_execution": executed,
-        }
+        return response

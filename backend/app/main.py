@@ -1610,6 +1610,9 @@ app.include_router(pi_commands_router)
 from .pi_command_delivery_api import router as pi_command_delivery_router
 app.include_router(pi_command_delivery_router)
 
+from .pi_link_api import router as pi_link_router
+app.include_router(pi_link_router)
+
 
 
 from .pi_target_config_api import router as pi_target_config_router

@@ -102,13 +102,18 @@ def normalize_measurement(reading: dict) -> dict:
     return result
 
 
-def telemetry_message(challenge_id: str, hardware_id: str,
-                      nonce_b64: str, reading: dict) -> bytes:
+def measurement_digest(reading: dict) -> bytes:
+    """SHA-256 of the canonical JSON of a normalized reading."""
     encoded = json.dumps(
         reading, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
     ).encode("ascii")
+    return hashlib.sha256(encoded).digest()
+
+
+def telemetry_message(challenge_id: str, hardware_id: str,
+                      nonce_b64: str, reading: dict) -> bytes:
     return (DOMAIN + cloud_message(challenge_id, hardware_id, nonce_b64) +
-            b"\x00" + hashlib.sha256(encoded).digest())
+            b"\x00" + measurement_digest(reading))
 
 
 def send_measurement(backend_url: str, hardware_id: str, key, reading: dict,

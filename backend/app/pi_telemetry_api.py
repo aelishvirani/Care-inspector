@@ -62,8 +62,8 @@ class SignedPiMeasurement(BaseModel):
     measurement: PiMeasurement
 
 
-def telemetry_message(challenge_id: str, hardware_id: str,
-                      nonce_b64: str, measurement: PiMeasurement) -> bytes:
+def measurement_digest(measurement: PiMeasurement) -> bytes:
+    """SHA-256 of the canonical JSON the Pi signed for this reading."""
     encoded = json.dumps(
         measurement.model_dump(
             mode="json",
@@ -84,12 +84,88 @@ def telemetry_message(challenge_id: str, hardware_id: str,
         ),
         sort_keys=True, separators=(",", ":"), ensure_ascii=True,
     ).encode("ascii")
+    return hashlib.sha256(encoded).digest()
+
+
+def telemetry_message(challenge_id: str, hardware_id: str,
+                      nonce_b64: str, measurement: PiMeasurement) -> bytes:
     return (DOMAIN + cloud_message(challenge_id, hardware_id, nonce_b64) +
-            b"\x00" + hashlib.sha256(encoded).digest())
+            b"\x00" + measurement_digest(measurement))
 
 
 def aware(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+class MeasurementRejected(Exception):
+    """A correctly signed reading that must not be stored."""
+
+    def __init__(self, status_code: int, detail: str, reason: str):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+        self.reason = reason
+
+
+def store_pi_measurement(db, pi, measurement: PiMeasurement, now: datetime):
+    """Store a reading whose signature was already verified (caller commits)."""
+    timestamp = aware(measurement.timestamp)
+    if abs((now - timestamp).total_seconds()) > 120:
+        raise MeasurementRejected(422, "Measurement timestamp outside allowed window", "stale")
+    if not all(math.isfinite(n) for n in (
+        measurement.temperature_c, measurement.pressure_mpa
+    )):
+        raise MeasurementRejected(422, "Non-finite measurements are not permitted", "invalid")
+
+    link = db.get(PrinterDiscoveryLink, measurement.device_id)
+    device = db.get(Device, measurement.device_id)
+    if (link is None or
+        link.collector_id != collector_id_for_pi(pi.hardware_id) or
+        device is None or device.customer_id is None):
+        raise MeasurementRejected(403, "Printer not linked and assigned to this Pi", "not_linked")
+
+    # Never overwrite a newer reading, even if the signed request is valid.
+    if device.last_seen is not None and timestamp <= aware(device.last_seen):
+        raise MeasurementRejected(409, "Measurement is not newer than existing data", "not_newer")
+
+    # Use server-verified discovery metadata, not client-supplied source.
+    source = f"{link.manufacturer.strip().lower()}_{link.protocol.strip().lower()}"
+    data = measurement.model_dump(mode="python")
+    data.update(source=source, online=True, timestamp=timestamp)
+    db.add(Measurement(**data))
+    device.source = source
+    device.online = True
+    device.status = measurement.status
+    device.last_seen = timestamp
+    device.print_count = measurement.print_count
+    device.temperature_c = measurement.temperature_c
+    device.pressure_mpa = measurement.pressure_mpa
+    device.ink_level_percent = measurement.ink_level_percent
+    device.makeup_level_percent = measurement.makeup_level_percent
+
+    for field in (
+        "model_name",
+        "serial_number",
+        "ink_name",
+        "ink_operating_time_hours",
+        "cumulative_operation_time_hours",
+        "ink_remaining_raw",
+        "ink_remaining_label",
+        "makeup_remaining_raw",
+        "makeup_remaining_label",
+    ):
+        if field in measurement.model_fields_set:
+            setattr(device, field, getattr(measurement, field))
+
+
+    set_alert(
+        db, device_id=device.device_id, alert_type="offline",
+        severity="critical", message="Device offline", active=False,
+    )
+    config = db.get(Configuration, 1)
+    if config is not None:
+        evaluate_measurement(db, data, config)
+    return timestamp
 
 
 @router.post("/ingest")
@@ -123,70 +199,14 @@ def ingest_signed_telemetry(request: SignedPiMeasurement):
             db.commit()
             raise HTTPException(403, "Invalid telemetry signature")
 
-        measurement = request.measurement
-        timestamp = aware(measurement.timestamp)
-        if abs((now - timestamp).total_seconds()) > 120:
+        try:
+            timestamp = store_pi_measurement(db, pi, request.measurement, now)
+        except MeasurementRejected as exc:
             db.commit()
-            raise HTTPException(422, "Measurement timestamp outside allowed window")
-        if not all(math.isfinite(n) for n in (
-            measurement.temperature_c, measurement.pressure_mpa
-        )):
-            db.commit()
-            raise HTTPException(422, "Non-finite measurements are not permitted")
-
-        link = db.get(PrinterDiscoveryLink, measurement.device_id)
-        device = db.get(Device, measurement.device_id)
-        if (link is None or
-            link.collector_id != collector_id_for_pi(pi.hardware_id) or
-            device is None or device.customer_id is None):
-            db.commit()
-            raise HTTPException(403, "Printer not linked and assigned to this Pi")
-
-        # Never overwrite a newer reading, even if the signed request is valid.
-        if device.last_seen is not None and timestamp <= aware(device.last_seen):
-            db.commit()
-            raise HTTPException(409, "Measurement is not newer than existing data")
-
-        # Use server-verified discovery metadata, not client-supplied source.
-        source = f"{link.manufacturer.strip().lower()}_{link.protocol.strip().lower()}"
-        data = measurement.model_dump(mode="python")
-        data.update(source=source, online=True, timestamp=timestamp)
-        db.add(Measurement(**data))
-        device.source = source
-        device.online = True
-        device.status = measurement.status
-        device.last_seen = timestamp
-        device.print_count = measurement.print_count
-        device.temperature_c = measurement.temperature_c
-        device.pressure_mpa = measurement.pressure_mpa
-        device.ink_level_percent = measurement.ink_level_percent
-        device.makeup_level_percent = measurement.makeup_level_percent
-
-        for field in (
-            "model_name",
-            "serial_number",
-            "ink_name",
-            "ink_operating_time_hours",
-            "cumulative_operation_time_hours",
-            "ink_remaining_raw",
-            "ink_remaining_label",
-            "makeup_remaining_raw",
-            "makeup_remaining_label",
-        ):
-            if field in measurement.model_fields_set:
-                setattr(device, field, getattr(measurement, field))
-
-
-        set_alert(
-            db, device_id=device.device_id, alert_type="offline",
-            severity="critical", message="Device offline", active=False,
-        )
-        config = db.get(Configuration, 1)
-        if config is not None:
-            evaluate_measurement(db, data, config)
+            raise HTTPException(exc.status_code, exc.detail)
         challenge.state = "telemetry_stored"
         db.commit()
         return {
-            "status": "stored", "device_id": device.device_id,
+            "status": "stored", "device_id": request.measurement.device_id,
             "timestamp": timestamp.isoformat(), "controls_enabled": False,
         }

@@ -8,6 +8,13 @@ import json
 import ipaddress
 
 
+# Longest wait for the next incoming TCP data. A healthy reply over NB-IoT
+# arrives within seconds; a stalled connection is dropped after this long so
+# it does not hold the shared modem lock for minutes (handshake stalls are
+# retried, a POST that was already sent is never re-sent).
+RECEIVE_TIMEOUT_SECONDS = 60
+
+
 class RetryableConnectionError(ConnectionError):
     """Connection failed before HTTP request transmission."""
 
@@ -212,7 +219,9 @@ class ModemTCP:
                 if line == "ERROR":
                     raise ConnectionError("SIM7028 TCP send failed")
 
-    def receive(self, timeout=180):
+    def receive(self, timeout=None):
+        if timeout is None:
+            timeout = RECEIVE_TIMEOUT_SECONDS
         deadline = time.monotonic() + timeout
 
         while time.monotonic() < deadline:

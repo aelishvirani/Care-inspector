@@ -101,6 +101,27 @@ class SIM7028HTTPSTests(unittest.TestCase):
             tcp.ensure_network()
             self.assertEqual(command.call_count, 5)
 
+    def test_stalled_receive_gives_up_after_sixty_seconds(self):
+        from collector.transports import sim7028_https
+
+        tcp = ModemTCP(MagicMock())
+        clock = {"now": 1000.0}
+
+        def sleep(seconds):
+            clock["now"] += seconds
+
+        with patch.object(tcp, "command",
+                          return_value=["+CIPRXGET: 4,0,0", "OK"]), \
+             patch.object(sim7028_https.time, "monotonic",
+                          side_effect=lambda: clock["now"]), \
+             patch.object(sim7028_https.time, "sleep", side_effect=sleep):
+            with self.assertRaises(TimeoutError):
+                tcp.receive()
+
+        self.assertEqual(sim7028_https.RECEIVE_TIMEOUT_SECONDS, 60)
+        self.assertGreaterEqual(clock["now"] - 1000.0, 60)
+        self.assertLess(clock["now"] - 1000.0, 62)
+
     def test_network_registration_denied(self):
         tcp = ModemTCP(MagicMock())
 

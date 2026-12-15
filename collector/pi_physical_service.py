@@ -180,6 +180,7 @@ def validate_physical_request(command, expected_device_id, environ=None):
     operation = {
         "physical_start": "start",
         "physical_stop": "stop",
+        "physical_custom": "custom",
     }.get(command.get("command"))
 
     if operation is None:
@@ -202,6 +203,38 @@ def validate_physical_request(command, expected_device_id, environ=None):
         raise PhysicalRejected("physical_execution_disabled")
 
     return operation
+
+
+def custom_write_for(command, environ):
+    """The checked register write of a custom command, or PhysicalRejected.
+
+    Every register must be in CARE_INSPECTOR_CUSTOM_WRITE_REGISTERS, set
+    once per printer from its manual. Empty means no custom command runs.
+    """
+    from .pi_custom_command import (
+        parse_modbus_write,
+        parse_register_allowlist,
+        registers_allowed,
+    )
+
+    env = os.environ if environ is None else environ
+
+    try:
+        write = parse_modbus_write(command.get("hex_code"))
+    except (ValueError, TypeError):
+        raise PhysicalRejected("invalid_custom_command")
+
+    try:
+        allowlist = parse_register_allowlist(
+            env.get("CARE_INSPECTOR_CUSTOM_WRITE_REGISTERS", "")
+        )
+    except ValueError:
+        raise PhysicalRejected("invalid_commissioning_values")
+
+    if not registers_allowed(write, allowlist):
+        raise PhysicalRejected("custom_register_not_allowed")
+
+    return write
 
 
 def classify_ux_operation(operation_status, ready_statuses=frozenset()):
@@ -357,7 +390,7 @@ async def verify_operation_result(
 
 async def _execute_session(
     command, operation, target, settings, commissioning, db_path,
-    *, build_driver, sleep, monotonic,
+    *, build_driver, sleep, monotonic, custom_write=None,
 ):
     from .printers.hitachi_modbus import (
         HitachiModbusPrinter,
@@ -379,8 +412,12 @@ async def _execute_session(
             status = await verify_printer_for_command(
                 driver, target, settings.device_id, commissioning
             )
-            readiness = verify_operation_readiness(
-                status, operation, commissioning.ready_statuses
+            # A custom write (e.g. clearing an error) must also work while
+            # the printer shows a fault, so only identity is checked.
+            readiness = "ready" if operation == "custom" else (
+                verify_operation_readiness(
+                    status, operation, commissioning.ready_statuses
+                )
             )
         except PhysicalRejected as exc:
             return rejected(exc.detail)
@@ -407,7 +444,12 @@ async def _execute_session(
             "Transmitting physical %s: %s", operation, command["command_id"]
         )
         try:
-            await getattr(driver, operation)()
+            if operation == "custom":
+                await driver.write_holding_registers(
+                    custom_write.address, custom_write.values
+                )
+            else:
+                await getattr(driver, operation)()
         except RemoteOperationNotSent:
             return rejected("printer_offline_at_transmission")
         except RemoteOperationRefused:
@@ -418,6 +460,14 @@ async def _execute_session(
             LOG.error("Write outcome unknown: %s", type(exc).__name__)
             return PhysicalOutcome(
                 "uncertain", "physical_uncertain", "write_response_lost"
+            )
+
+        if operation == "custom":
+            # Accepted by the printer. No readback is defined for a custom
+            # write, so it is reported as written, never as verified.
+            return PhysicalOutcome(
+                "completed", "physical_written",
+                f"written_{custom_write.address:04x}",
             )
 
         # Written. Verification runs after the lock is released.
@@ -462,6 +512,10 @@ async def execute_physical_command(
             command, settings.device_id, environ
         )
         commissioning = physical_commissioning(environ, operation)
+        custom_write = (
+            custom_write_for(command, environ)
+            if operation == "custom" else None
+        )
     except PhysicalRejected as exc:
         return rejected(exc.detail)
 
@@ -484,6 +538,7 @@ async def execute_physical_command(
         outcome = await _execute_session(
             command, operation, target, settings, commissioning, db_path,
             build_driver=build_driver, sleep=sleep, monotonic=monotonic,
+            custom_write=custom_write,
         )
 
     if outcome is not None:

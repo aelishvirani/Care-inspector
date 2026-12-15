@@ -20,7 +20,9 @@ EXCHANGE_PATH = "/api/pi-link/exchange"
 # Time for the request and reply themselves, on top of the server's wait.
 NETWORK_ALLOWANCE_SECONDS = 30
 
-PHYSICAL_COMMANDS = frozenset({"physical_start", "physical_stop"})
+PHYSICAL_COMMANDS = frozenset({
+    "physical_start", "physical_stop", "physical_custom",
+})
 
 
 def _raise_for_status(status, body, path):

@@ -37,6 +37,8 @@ const REASONS = {
   readback_failed: 'printer status could not be read after the command',
   fault_after_write: 'printer reported a fault after the command',
   modbus_exception_response: 'printer rejected the command',
+  invalid_custom_command: 'the hex code is not a Modbus register write (06 or 10)',
+  custom_register_not_allowed: 'this register is not allowed in CARE_INSPECTOR_CUSTOM_WRITE_REGISTERS on the Raspberry Pi',
 }
 
 export function describeReason(detail) {
@@ -50,10 +52,20 @@ export function describeReason(detail) {
   return REASONS[detail] || detail
 }
 
-export function describePhysicalOutcome(status, operation) {
-  const action = operation === 'start' ? 'Start' : 'Stop'
+export function describePhysicalOutcome(status, operation, name) {
+  const action = operation === 'start'
+    ? 'Start'
+    : operation === 'stop' ? 'Stop' : '"' + (name || 'Command') + '"'
   const state = status?.state
   const reason = describeReason(status?.result_detail)
+
+  if (state === 'completed' && status.result === 'written') {
+    return {
+      tone: 'success',
+      message: action + ' sent: the printer accepted it. Its effect is not'
+        + ' read back; check the printer status.',
+    }
+  }
 
   if (state === 'completed' && status.physical_execution === true) {
     return {

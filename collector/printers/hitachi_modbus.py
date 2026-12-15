@@ -432,6 +432,25 @@ class HitachiModbusPrinter(PrinterDriver):
         self,
         value: int,
     ) -> None:
+        await self.write_holding_registers(
+            self.REG_REMOTE_OPERATION, (value,)
+        )
+
+    async def write_holding_registers(
+        self,
+        address: int,
+        values,
+    ) -> None:
+        """Write holding registers once (06 for one, 10 for several).
+
+        Only for checked commands: start/stop and allowlisted custom
+        writes. Never retried here.
+        """
+        values = [int(value) for value in values]
+
+        if not values or not all(0 <= v <= 0xFFFF for v in values):
+            raise RemoteOperationNotSent("Invalid register values")
+
         connection = (
             await self._read_input_registers(
                 self.REG_CONNECTION_STATUS
@@ -446,7 +465,10 @@ class HitachiModbusPrinter(PrinterDriver):
                 "remote operation is not allowed"
             )
 
-        write = self.client.write_register
+        write = (
+            self.client.write_register if len(values) == 1
+            else self.client.write_registers
+        )
         parameters = signature(write).parameters
 
         if "slave" in parameters:
@@ -458,15 +480,18 @@ class HitachiModbusPrinter(PrinterDriver):
                 "Unsupported PyModbus write interface"
             )
 
-        response = await write(
-            address=self.REG_REMOTE_OPERATION,
-            value=value,
-            **id_argument,
-        )
+        if len(values) == 1:
+            response = await write(
+                address=address, value=values[0], **id_argument,
+            )
+        else:
+            response = await write(
+                address=address, values=values, **id_argument,
+            )
 
         if response.isError():
             raise RemoteOperationRefused(
-                "Hitachi remote-operation "
+                f"Hitachi register 0x{address:04X} "
                 f"write failed: {response}"
             )
 

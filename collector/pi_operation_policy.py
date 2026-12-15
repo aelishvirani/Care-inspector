@@ -4,12 +4,15 @@ import os
 
 
 ALLOWED_OPERATIONS = frozenset({"start", "stop"})
+# "custom": a configured Modbus register write, limited on the Pi to the
+# registers in CARE_INSPECTOR_CUSTOM_WRITE_REGISTERS.
+PHYSICAL_OPERATIONS = ALLOWED_OPERATIONS | {"custom"}
 
 
 def validate_operation(command, environ=None):
     env = os.environ if environ is None else environ
 
-    if command not in ALLOWED_OPERATIONS:
+    if command not in PHYSICAL_OPERATIONS:
         raise ValueError("Unsupported printer operation")
 
     if env.get("CARE_INSPECTOR_ENABLE_PHYSICAL_COMMANDS", "0") != "1":

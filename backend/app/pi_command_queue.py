@@ -57,6 +57,27 @@ class PiQueuedCommand(Base):
         String(500), nullable=True
     )
 
+    # Hex of a custom Modbus register write (physical_custom only).
+    payload: Mapped[str | None] = mapped_column(
+        String(512), nullable=True
+    )
+
+
+def ensure_queue_columns(engine):
+    """Add columns introduced after the table was first created."""
+    from sqlalchemy import inspect, text
+
+    columns = {
+        column["name"]
+        for column in inspect(engine).get_columns("pi_queued_commands")
+    }
+
+    if "payload" not in columns:
+        with engine.begin() as connection:
+            connection.execute(text(
+                "ALTER TABLE pi_queued_commands ADD COLUMN payload VARCHAR(512)"
+            ))
+
 
 # Signed Pi results for physical commands and what each one proves.
 # physical_execution is True only when the Pi signed that the write was
@@ -85,6 +106,11 @@ PHYSICAL_OUTCOMES = {
     "physical_uncertain": {
         "state": "uncertain", "transmitted": None,
         "accepted": None, "verified": False,
+    },
+    # Custom register write: sent and accepted, effect not read back.
+    "physical_written": {
+        "state": "completed", "transmitted": True,
+        "accepted": True, "verified": False,
     },
     # Legacy codes from Pi software before execution integration.
     "physical_completed": {

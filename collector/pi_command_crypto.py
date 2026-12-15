@@ -127,6 +127,7 @@ PHYSICAL_RESULTS = frozenset({
     "physical_refused",
     "physical_accepted_unverified",
     "physical_uncertain",
+    "physical_written",
     "physical_completed",
     "physical_failed",
 })

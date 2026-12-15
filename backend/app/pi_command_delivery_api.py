@@ -580,7 +580,7 @@ from .pi_command_crypto import (
     physical_ack_message,
 )
 
-PHYSICAL_COMMANDS = ("physical_start", "physical_stop")
+PHYSICAL_COMMANDS = ("physical_start", "physical_stop", "physical_custom")
 
 
 def physical_delivery_enabled():
@@ -593,7 +593,7 @@ def physical_delivery_enabled():
 
 
 def _physical_delivery(command):
-    return {
+    delivery = {
         "command_id": command.command_id,
         "device_id": command.device_id,
         "command": command.command,
@@ -601,6 +601,9 @@ def _physical_delivery(command):
         "physical_execution": False,
         "mode": "physical",
     }
+    if command.command == "physical_custom":
+        delivery["hex_code"] = command.payload
+    return delivery
 
 
 def claim_physical_commands(db, pi, now, *, redeliver=False):
@@ -805,9 +808,10 @@ def _show_confirmed_status(db, command, result):
         return
 
     device = db.get(Device, command.device_id)
+    status = CONFIRMED_STATUS.get(command.command)
 
-    if device is not None:
-        device.status = CONFIRMED_STATUS[command.command]
+    if device is not None and status is not None:
+        device.status = status
 
 
 def lookup_physical_command(db, pi, command_id):

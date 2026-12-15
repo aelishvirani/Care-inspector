@@ -6,6 +6,7 @@ import {
 import {
   sendPrinterCommand,
   sendPhysicalPrinterCommand,
+  sendCustomPrinterCommand,
   waitForPhysicalCommand,
 } from '../../services/printerService'
 
@@ -198,10 +199,15 @@ export default function PrinterControlButtons({
     )
     if (!command || pending !== null || !online) return
 
+    const label = printer.display_name || printer.device_id
+    const simulated = printer.source === 'simulator'
+
     const confirmed = window.confirm(
-      'Test "' + command.name + '" on ' +
-      (printer.display_name || printer.device_id) +
-      '? This is a DRY RUN. No command bytes will be sent.'
+      simulated
+        ? 'Test "' + command.name + '" on ' + label
+          + '? This is a DRY RUN. No command bytes will be sent.'
+        : 'Send "' + command.name + '" (' + command.hex_code + ') to '
+          + label + '?\n\nThis writes to the real printer once.'
     )
     if (!confirmed) return
 
@@ -209,10 +215,36 @@ export default function PrinterControlButtons({
     setError('')
     setTestResult('')
     try {
-      const result = await testPrinterCommand(printer.device_id, command.id)
-      setTestResult(result.message || 'Dry-run completed without transmission.')
+      if (simulated) {
+        const result = await testPrinterCommand(printer.device_id, command.id)
+        setTestResult(result.message || 'Dry-run completed without transmission.')
+        return
+      }
+
+      const queued = await sendCustomPrinterCommand(
+        printer.device_id, command.id
+      )
+      setTestResult(describePhysicalProgress(queued))
+
+      const outcome = await waitForPhysicalCommand(
+        printer.device_id,
+        queued.command_id,
+        update => setTestResult(describePhysicalProgress(update))
+      )
+      const summary = describePhysicalOutcome(outcome, 'custom', command.name)
+
+      if (['success', 'info'].includes(summary.tone)) {
+        setTestResult(summary.message)
+      } else {
+        setTestResult('')
+        setError(summary.message)
+      }
+
+      if (onChanged) {
+        await onChanged()
+      }
     } catch (err) {
-      setError(err.message || 'Dry-run failed')
+      setError(err.message || 'Command failed')
     } finally {
       setPending(null)
     }
@@ -296,7 +328,7 @@ export default function PrinterControlButtons({
           onChange={event => setSelectedCustomCommand(event.target.value)}
           onClick={event => event.stopPropagation()}
           style={{ maxWidth: compact ? 140 : 220 }}
-          title="Select a command for a safe dry-run test"
+          title="Select a configured command"
         >
           <option value="">Commands...</option>
           {customCommands.map(command => (
@@ -311,9 +343,15 @@ export default function PrinterControlButtons({
           className="printer-command-button"
           disabled={!online || !selectedCustomCommand || pending !== null}
           onClick={runTestCommand}
-          title="Audit-only test. No bytes are sent to any printer."
+          title={
+            printer?.source === 'simulator'
+              ? 'Audit-only test. No bytes are sent to any printer.'
+              : 'Send the selected command to the printer once.'
+          }
         >
-          {pending === 'test' ? 'Testing...' : 'Test Execute'}
+          {pending === 'test'
+            ? 'Sending...'
+            : (printer?.source === 'simulator' ? 'Test Execute' : 'Execute')}
         </button>
 
       </div>

@@ -11,6 +11,10 @@ from .auth import get_current_user, require_technician
 from .database import SessionLocal
 from .models import Device, User
 from .pi_command_queue import PiQueuedCommand, describe_physical_result
+
+PHYSICAL_COMMANDS = frozenset({
+    "physical_start", "physical_stop", "physical_custom",
+})
 from .pi_registered_devices import PiRegisteredDevice
 from .pi_signed_discovery import collector_id_for_pi
 from .printer_discovery_links import PrinterDiscoveryLink
@@ -70,7 +74,62 @@ def queue_physical_operation(
     )
 
 
-def _queue_command(device_id, user, operation):
+@router.post(
+    "/{device_id}/physical/custom/{printer_command_id}", status_code=201,
+)
+def queue_physical_custom(
+    device_id: str,
+    printer_command_id: int,
+    user: User = Depends(get_current_user),
+):
+    """Run a configured custom command (Modbus register write) once."""
+    from .audit import log_audit
+    from .command_protocol_validation import parse_modbus_write
+    from .printer_commands import PrinterCommand
+
+    require_technician(user)
+
+    if os.environ.get(
+        "CARE_INSPECTOR_ENABLE_PHYSICAL_COMMAND_QUEUE", "0"
+    ) != "1":
+        raise HTTPException(403, "Physical command queue disabled")
+
+    with SessionLocal() as db:
+        stored = db.get(PrinterCommand, printer_command_id)
+
+        if stored is None or stored.device_id != device_id:
+            raise HTTPException(404, "Command not found for printer")
+
+        try:
+            write = parse_modbus_write(stored.hex_code)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+        name = stored.name
+        hex_code = "".join(stored.hex_code.split()).upper()
+
+    result = _queue_command(
+        device_id, user, "physical_custom", payload=hex_code,
+    )
+
+    with SessionLocal() as db:
+        log_audit(
+            db, user=user, category="PRINTER_CONTROL",
+            action="PRINTER_CUSTOM_COMMAND_QUEUED", outcome="SUCCESS",
+            object_type="device", object_id=device_id,
+            details=(
+                f"command_id={result['command_id']}, name={name}, "
+                f"hex={hex_code}, register=0x{write.address:04X}, "
+                f"values={len(write.values)}"
+            ),
+        )
+        db.commit()
+
+    result["command_name"] = name
+    return result
+
+
+def _queue_command(device_id, user, operation, payload=None):
     require_technician(user)
 
     with SessionLocal() as db:
@@ -88,9 +147,9 @@ def _queue_command(device_id, user, operation):
         ):
             raise HTTPException(403, "Printer access denied")
 
-        if not device.online and operation in {
-            "dry_run", "physical_start", "physical_stop"
-        }:
+        if not device.online and (
+            operation == "dry_run" or operation in PHYSICAL_COMMANDS
+        ):
             raise HTTPException(409, "Printer is offline")
 
         link = db.get(PrinterDiscoveryLink, device_id)
@@ -132,6 +191,7 @@ def _queue_command(device_id, user, operation):
             expires_at=now + timedelta(
                 seconds=COMMAND_EXPIRY_SECONDS
             ),
+            payload=payload,
         )
 
         db.add(command)
@@ -144,9 +204,7 @@ def _queue_command(device_id, user, operation):
             "command": command.command,
             "state": command.state,
             "mode": (
-                "physical" if operation in {
-                    "physical_start", "physical_stop"
-                }
+                "physical" if operation in PHYSICAL_COMMANDS
                 else "dry_run" if operation == "dry_run"
                 else "simulation"
             ),
@@ -200,9 +258,7 @@ def get_command_status(
         if state == "queued" and expiry <= now:
             state = "expired"
 
-        physical = command.command in {
-            "physical_start", "physical_stop"
-        }
+        physical = command.command in PHYSICAL_COMMANDS
 
         delivered_at = (
             datetime.fromisoformat(timestamp(command.delivered_at))
@@ -272,7 +328,7 @@ def resolve_physical_command(
         if (
             command is None
             or command.device_id != device_id
-            or command.command not in {"physical_start", "physical_stop"}
+            or command.command not in PHYSICAL_COMMANDS
         ):
             raise HTTPException(404, "Command unavailable")
 

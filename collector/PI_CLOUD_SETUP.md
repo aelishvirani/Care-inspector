@@ -77,3 +77,26 @@ one connection open and sends everything over it:
 Logs: `journalctl -u care-inspector-pi-link -f`.
 Back to the three separate services:
 `sudo sh collector/systemd/install-pi-services.sh` (no argument).
+
+## Custom commands (Configuration page: name + hex)
+
+Admins and Technicians can add a command per printer as a name and the hex
+of a Modbus register write, then run it with "Execute" next to the
+"Commands..." dropdown. The Pi adds the Modbus TCP header itself.
+
+    06 AAAA VVVV               write value VVVV to holding register AAAA
+    10 AAAA NNNN BB VVVV...    write NNNN (1-16) registers, BB = 2 x NNNN
+
+Example: `06 24 94 00 01` writes 1 to register 0x2494 (UX remote stop).
+Register numbers and values come from the printer's Modbus manual.
+
+The Pi writes only to registers listed in its env file, set once per
+printer (empty = no custom command runs):
+
+    CARE_INSPECTOR_CUSTOM_WRITE_REGISTERS=0x2494,0x2490-0x24A0
+
+A custom command uses the same path as Start/Stop: Admin/Technician only,
+CARE_INSPECTOR_ENABLE_PHYSICAL_COMMANDS=1, printer identity check, journal
+(never sent twice, never retried) and an audit entry. It works while the
+printer shows a fault (to clear errors). The dashboard reports "sent, the
+printer accepted it"; its effect is not read back.

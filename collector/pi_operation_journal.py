@@ -226,6 +226,7 @@ PHYSICAL_RESULT_STATES = {
     "physical_refused": "failed",
     "physical_accepted_unverified": "uncertain",
     "physical_uncertain": "uncertain",
+    "physical_written": "completed",
     "physical_completed": "completed",
     "physical_failed": "failed",
 }
@@ -301,7 +302,9 @@ def claim_physical_command(db_path, command_id, operation):
     if str(UUID(command_id)) != command_id:
         raise ValueError("Invalid command identifier")
 
-    if operation not in {"physical_start", "physical_stop"}:
+    if operation not in {
+        "physical_start", "physical_stop", "physical_custom",
+    }:
         raise ValueError("Invalid physical operation")
 
     with closing(sqlite3.connect(db_path, timeout=10)) as db:

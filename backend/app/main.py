@@ -188,6 +188,9 @@ async def lifespan(app: FastAPI):
         bind=engine
     )
 
+    from .pi_command_queue import ensure_queue_columns
+    ensure_queue_columns(engine)
+
     with SessionLocal() as db:
         get_configuration(db)
 

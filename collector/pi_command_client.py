@@ -424,7 +424,9 @@ def fetch_physical_commands(
             raise ValueError("Invalid command")
 
         if (
-            command.get("command") not in {"physical_start", "physical_stop"}
+            command.get("command") not in {
+                "physical_start", "physical_stop", "physical_custom",
+            }
             or command.get("mode") != "physical"
             or command.get("physical_execution") is not False
         ):

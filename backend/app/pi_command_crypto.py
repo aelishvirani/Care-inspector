@@ -119,6 +119,8 @@ def physical_fetch_message(
 # refused           transmitted; printer returned a Modbus exception
 # accepted_unverified  accepted by Modbus; target state not confirmed
 # uncertain         may have been transmitted; outcome unknown
+# written           custom register write accepted by Modbus; its effect
+#                   is not checked (no readback is defined for it)
 # completed/failed  legacy codes from earlier Pi software
 PHYSICAL_RESULTS = frozenset({
     "physical_verified",
@@ -127,6 +129,7 @@ PHYSICAL_RESULTS = frozenset({
     "physical_refused",
     "physical_accepted_unverified",
     "physical_uncertain",
+    "physical_written",
     "physical_completed",
     "physical_failed",
 })

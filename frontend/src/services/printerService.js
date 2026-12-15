@@ -84,6 +84,20 @@ export function sendPrinterCommand(
 }
 
 
+// Run a configured custom command (Modbus register write) once.
+export function sendCustomPrinterCommand(
+  deviceId,
+  printerCommandId
+) {
+  return apiPost(
+    `/secure/pi-commands/${encodeURIComponent(
+      deviceId
+    )}/physical/custom/${encodeURIComponent(printerCommandId)}`,
+    {}
+  )
+}
+
+
 export function sendPhysicalPrinterCommand(
   deviceId,
   command

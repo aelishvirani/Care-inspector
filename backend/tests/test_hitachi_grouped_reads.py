@@ -62,7 +62,7 @@ class HitachiGroupedReadsTests(unittest.IsolatedAsyncioTestCase):
             "device_id": "hitachi-ux2-real-001",
             "source": "hitachi_modbus",
             "online": True,
-            "status": "stopped",
+            "status": "ready",
             "model_name": "UX2",
             "serial_number": 12345,
             "serial_number_raw_words": [0, 12345],
@@ -89,6 +89,22 @@ class HitachiGroupedReadsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result[key], value, key)
 
         self.assertIn("timestamp", result)
+
+    async def test_status_follows_operation_register_not_detail(self):
+        # UX-D150W: 0x0008 read "starting" while 0x0002 said stopped.
+        self.registers[0x0002] = 0x0030
+        self.registers[0x0008] = 0x00F0
+
+        result = await self.driver.read_measurement()
+
+        self.assertEqual(result["status"], "stopped")
+
+    async def test_unknown_operation_status_is_not_shown_as_stopped(self):
+        self.registers[0x0002] = 0x004B
+
+        result = await self.driver.read_measurement()
+
+        self.assertEqual(result["status"], "unknown_0x004B")
 
     async def test_current_register_request_count(self):
         await self.driver.read_measurement()

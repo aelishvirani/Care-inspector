@@ -192,6 +192,23 @@ class HitachiModbusPrinter(PrinterDriver):
         )
 
     @staticmethod
+    def _operation_state(value: int) -> str:
+        # Dashboard status comes from input register 0x0002 (operation
+        # status), the same register the physical worker verifies against.
+        # Observed on UX-D150W: 0x30 stopped, 0x31 jet running/ready.
+        # 0x0008 (operation detail) stays in the raw status only: on the
+        # UX it reported "starting" while the printer was stopped.
+        mapping = {
+            0x0030: "stopped",
+            0x0031: "ready",
+        }
+
+        return mapping.get(
+            value,
+            f"unknown_0x{value:04X}",
+        )
+
+    @staticmethod
     def _operation_detail(value: int) -> str:
         mapping = {
             0x0030: "stopped",
@@ -494,7 +511,9 @@ class HitachiModbusPrinter(PrinterDriver):
                 online,
 
             "status":
-                data["operation_detail"],
+                self._operation_state(
+                    data["operation_status_raw"]
+                ),
 
             "print_count":
                 data["print_count"],

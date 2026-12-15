@@ -2,6 +2,10 @@
 Description=Care-Inspector signed single-printer Raspberry Pi telemetry (experimental)
 Wants=network-online.target
 After=network-online.target
+# Wait for the SIM7028 USB modem at boot (missing port is a permanent
+# error in the services, so do not start before it appears).
+Wants=dev-ttyACM0.device
+After=dev-ttyACM0.device
 StartLimitIntervalSec=600
 StartLimitBurst=5
 
@@ -20,7 +24,7 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadOnlyPaths=/var/lib/care-inspector /etc/care-inspector
-# Printer Modbus lock shared with the physical command worker.
+# Modem and printer Modbus locks shared with the other Pi services.
 ReadWritePaths=/run/lock/care-inspector
 
 [Install]

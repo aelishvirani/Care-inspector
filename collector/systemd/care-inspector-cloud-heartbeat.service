@@ -2,6 +2,10 @@
 Description=Care-Inspector Raspberry Pi signed cloud check-in
 Wants=network-online.target
 After=network-online.target
+# Wait for the SIM7028 USB modem at boot (missing port is a permanent
+# error in the services, so do not start before it appears).
+Wants=dev-ttyACM0.device
+After=dev-ttyACM0.device
 StartLimitIntervalSec=600
 StartLimitBurst=5
 
@@ -18,7 +22,9 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadOnlyPaths=/var/lib/care-inspector
+ReadOnlyPaths=/var/lib/care-inspector /etc/care-inspector
+# SIM7028 modem lock shared with telemetry and the physical worker.
+ReadWritePaths=/run/lock/care-inspector
 
 [Install]
 WantedBy=multi-user.target

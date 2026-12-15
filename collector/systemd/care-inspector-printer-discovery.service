@@ -16,5 +16,6 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadOnlyPaths=/var/lib/care-inspector /etc/care-inspector
+ReadWritePaths=/run/lock/care-inspector
 
 # Deliberately separate from measurement collection and remote printer control.

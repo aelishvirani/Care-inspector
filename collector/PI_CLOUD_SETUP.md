@@ -42,3 +42,15 @@ A successful proof updates `pi_heartbeats.last_authenticated_at`. A Technician/A
 This is **proof of a recent signed check-in, not a continuously open socket, telemetry session, or printer connection**. It does not yet register discovered printer inventory, receive remote configuration, or authorize commands.
 
 **Never install the service on a production Pi until the BLE registration and cloud pairing flow has been tested on that actual device and its private key can be securely retained.**
+
+## Automatic startup (cloud, telemetry, physical worker)
+
+Fill in `/etc/care-inspector/pi-cloud.env` (from `collector/systemd/pi-cloud.env.example`), stop every manual `pi_run` with Ctrl+C, then from the checkout:
+
+```bash
+cd ~/Care-inspector && sudo sh collector/systemd/install-pi-services.sh
+```
+
+The script copies `collector/` to `/opt/care-inspector` (root-owned, venv using the system packages), moves the printer list to `/etc/care-inspector/printer-targets.json` and the physical journal to `/var/lib/care-inspector/physical/journal.sqlite3` (SQLite backup copy; the old file is left in place), runs the read-only preflight, then enables and starts the three units. Re-run it after every `git pull` to deploy the new code. Do not run `pi_run` by hand while the services are running.
+
+Printer writes still follow only `CARE_INSPECTOR_ENABLE_PHYSICAL_COMMANDS` and `CARE_INSPECTOR_PHYSICAL_COMMISSIONED`; after changing the file, `sudo systemctl restart care-inspector-physical-commands`. A restart never restarts the printer or re-sends a command.

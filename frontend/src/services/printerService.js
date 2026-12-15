@@ -136,7 +136,7 @@ export async function waitForPhysicalCommand(
     }
 
     await new Promise(
-      resolve => setTimeout(resolve, 3000)
+      resolve => setTimeout(resolve, 1000)
     )
   }
 

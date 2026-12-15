@@ -11,7 +11,9 @@ import {
 } from '../services/printerService'
 
 
-const REFRESH_INTERVAL = 5000
+// The detail page has Start/Stop: refresh often enough that a confirmed
+// result and the next reading show within a second or two.
+const REFRESH_INTERVAL = 2000
 
 
 export function usePrinterDetail(

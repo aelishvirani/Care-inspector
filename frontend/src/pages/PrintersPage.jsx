@@ -20,7 +20,7 @@ export default function PrintersPage() {
     loading,
     error,
     refresh,
-  } = usePrinters()
+  } = usePrinters({ refreshInterval: 2000 })
 
   const [
     search,

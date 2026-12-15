@@ -12,7 +12,9 @@ import {
 const REFRESH_INTERVAL = 5000
 
 
-export function usePrinters() {
+// Pages with Start/Stop pass a shorter interval so a confirmed result and
+// the next reading appear within a second or two.
+export function usePrinters({ refreshInterval = REFRESH_INTERVAL } = {}) {
   const [printers, setPrinters] =
     useState([])
 
@@ -52,13 +54,13 @@ export function usePrinters() {
 
     const interval = setInterval(
       refresh,
-      REFRESH_INTERVAL
+      refreshInterval
     )
 
     return () =>
       clearInterval(interval)
 
-  }, [refresh])
+  }, [refresh, refreshInterval])
 
 
   return {

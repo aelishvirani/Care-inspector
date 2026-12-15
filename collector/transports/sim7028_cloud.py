@@ -5,6 +5,9 @@ from urllib.parse import urlsplit
 from .sim7028_https import post_json as modem_post_json
 
 
+STALE_MEASUREMENT_DETAIL = "Measurement timestamp outside allowed window"
+
+
 def post_json(base_url, path, payload, *,
               port="/dev/ttyACM0"):
 
@@ -38,6 +41,22 @@ def post_json(base_url, path, payload, *,
         raise ConnectionError(
             "Authentication challenge expired; fresh challenge required"
         )
+
+    if (
+        status == 422
+        and path == "/api/pi-telemetry/ingest"
+        and isinstance(response, dict)
+        and response.get("detail") == STALE_MEASUREMENT_DETAIL
+    ):
+        # The reading waited too long (shared modem queue, slow NB-IoT) or
+        # the Pi clock differs from the server. Discard it; the caller takes
+        # a fresh reading after its backoff instead of stopping for good.
+        import logging
+        logging.getLogger(__name__).warning(
+            "Measurement reached the server outside its 120 s window; "
+            "taking a new reading (check the Pi clock if this repeats)"
+        )
+        raise ConnectionError("Measurement too old when it reached the server")
 
     if 500 <= status <= 599:
         raise ConnectionError(

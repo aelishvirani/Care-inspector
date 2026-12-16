@@ -42,16 +42,33 @@ export function printerStatus(
     }
   }
 
-  return {
-    label:
-      printer.status
-        ?.replaceAll('_', ' ')
-        ?.toUpperCase()
-      || 'Online',
+  const label =
+    printer.status
+      ?.replaceAll('_', ' ')
+      ?.toUpperCase()
+    || 'Online'
 
-    className: 'online',
+  // Green only for states known to be healthy. Anything the printer
+  // reports that we do not recognise (e.g. unknown_0x0034) is shown
+  // as a warning, never as healthy.
+  return {
+    label,
+    className:
+      !printer.status
+      || HEALTHY_STATUSES.has(printer.status)
+        ? 'online'
+        : 'warning',
   }
 }
+
+
+export const HEALTHY_STATUSES = new Set([
+  'ready',
+  'printing',
+  'running',
+  'online',
+  'idle',
+])
 
 
 export function relativeLastSeen(

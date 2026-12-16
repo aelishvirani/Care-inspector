@@ -17,43 +17,14 @@ import PrinterStatusFilter
 
 import {
   offlineReason,
+  printerStatus,
 } from '../utils/printerStatus'
 
 import '../styles/role-panels.css'
 
 
-function getStatus(printer) {
-  if (!printer.online) {
-    return {
-      label: 'Offline',
-      className: 'offline',
-    }
-  }
-
-  if (printer.status === 'fault') {
-    return {
-      label: 'Fault',
-      className: 'fault',
-    }
-  }
-
-  if (printer.status === 'warning') {
-    return {
-      label: 'Warning',
-      className: 'warning',
-    }
-  }
-
-  return {
-    label:
-      printer.status
-        ?.replaceAll('_', ' ')
-        ?.toUpperCase()
-      || 'Online',
-
-    className: 'online',
-  }
-}
+// Same colours as the fleet table: unknown states are never green.
+const getStatus = printerStatus
 
 
 function remainingValue(

@@ -26,7 +26,12 @@ from backend.app.pi_command_crypto import physical_ack_message
 from backend.app.pi_command_queue import PiQueuedCommand
 from backend.app.pi_heartbeat import PiHeartbeat
 from backend.tests.test_pi_telemetry import PiTelemetryTests
-from collector.pi_link_client import LinkClient, confirmed_acknowledgements
+from collector.pi_link_client import (
+    LinkClient,
+    confirmed_acknowledgements,
+    corrected_reading,
+    parse_server_time,
+)
 
 
 class PiLinkTests(unittest.TestCase):
@@ -376,6 +381,107 @@ class LinkCryptoMirrorTests(unittest.TestCase):
                 wait_seconds=0, physical=False,
             )
 
+
+class PiClockTests(unittest.TestCase):
+    """A Pi whose clock is a day behind (no clock battery, no NTP)."""
+
+    DAY = 24 * 60 * 60
+
+    def setUp(self):
+        fixture = PiLinkTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        self.fixture = fixture
+        self.session = fixture.session
+        self.client = fixture.client
+        self.hardware_id = fixture.hardware_id
+        self.reading = fixture.reading
+        self.link = LinkClient(
+            self.hardware_id, fixture.key, fixture.post,
+            wall_clock=lambda: time.time() - self.DAY,
+        )
+
+    def behind_reading(self, **overrides):
+        stamp = datetime.now(timezone.utc) - timedelta(seconds=self.DAY)
+        return self.reading(timestamp=stamp.isoformat(), **overrides)
+
+    def stored_timestamps(self):
+        with self.session() as db:
+            return [aware(m.timestamp) for m in db.scalars(
+                select(Measurement).order_by(Measurement.id)
+            )]
+
+    def test_readings_from_a_day_behind_clock_are_stored(self):
+        with self.assertLogs("collector.pi_link_client", "WARNING") as logs:
+            first = self.link.exchange(reading=self.behind_reading())
+            second = self.link.exchange(
+                reading=self.behind_reading(print_count=8),
+            )
+
+        self.assertEqual(first["telemetry"], "stored")
+        self.assertEqual(second["telemetry"], "stored")
+        self.assertAlmostEqual(self.link.clock_offset, self.DAY, delta=30)
+
+        # Stored with backend time, not the Pi's.
+        now = datetime.now(timezone.utc)
+        for stamp in self.stored_timestamps():
+            self.assertLess(abs((now - stamp).total_seconds()), 30)
+
+        # Warned once, not on every exchange.
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("behind", logs.output[0])
+
+    def test_without_correction_the_backend_still_refuses_old_readings(self):
+        # The 120 s check on the backend is unchanged.
+        self.link.clock_offset = None
+        self.link.challenge = {
+            **self.client.post(
+                "/api/pi-auth/challenge",
+                json={"hardware_id": self.hardware_id},
+            ).json(),
+        }
+        reply = self.link.exchange(reading=self.behind_reading())
+        self.assertEqual(reply["telemetry"], "stale")
+
+    def test_replies_carry_server_time(self):
+        reply = self.link.exchange(reading=self.behind_reading())
+        server = parse_server_time(reply["server_time"])
+        now = datetime.now(timezone.utc)
+        self.assertLess(abs((now - server).total_seconds()), 5)
+
+
+def aware(value):
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+class ClockHelperTests(unittest.TestCase):
+
+    def test_parse_server_time(self):
+        self.assertEqual(
+            parse_server_time("2026-12-16T09:00:00Z"),
+            datetime(2026, 12, 16, 9, tzinfo=timezone.utc),
+        )
+        for bad in (None, 5, "", "yesterday", "2026-12-16T09:00:00",
+                    "2026-12-16T09:00:00Z" + " " * 40):
+            self.assertIsNone(parse_server_time(bad), bad)
+
+    def test_corrected_reading(self):
+        reading = {"timestamp": "2026-12-15T09:00:00Z", "status": "ready"}
+        moved = corrected_reading(reading, 86400.0)
+        self.assertEqual(moved["timestamp"], "2026-12-16T09:00:00Z")
+        self.assertEqual(moved["status"], "ready")
+        self.assertEqual(reading["timestamp"], "2026-12-15T09:00:00Z")
+
+        self.assertIs(corrected_reading(reading, None), reading)
+        self.assertIs(corrected_reading(reading, 0.0), reading)
+        self.assertIsNone(corrected_reading(None, 5.0))
+
+    def test_a_correct_clock_is_not_reported(self):
+        server = datetime.now(timezone.utc).isoformat()
+        client = LinkClient("hw", None, None)
+        with self.assertNoLogs("collector.pi_link_client", "WARNING"):
+            client._learn_clock({"server_time": server})
+        self.assertLess(abs(client.clock_offset), 5)
 
 if __name__ == "__main__":
     unittest.main()

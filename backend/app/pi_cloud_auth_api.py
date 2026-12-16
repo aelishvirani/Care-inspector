@@ -67,7 +67,17 @@ def start_cloud_auth(request: ChallengeRequest):
             expires_at=now + timedelta(seconds=60),
         ))
         db.commit()
-    return {"challenge_id": challenge_id, "nonce_b64": nonce, "expires_in_seconds": 60}
+    return {
+        "challenge_id": challenge_id, "nonce_b64": nonce,
+        "expires_in_seconds": 60,
+        # Lets a Pi without a working clock stamp its readings correctly.
+        "server_time": server_time(),
+    }
+
+
+def server_time() -> str:
+    """Current backend time (UTC, ISO 8601 with Z)."""
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 @router.post("/prove")

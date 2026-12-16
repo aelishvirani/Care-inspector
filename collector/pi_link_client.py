@@ -5,11 +5,19 @@ every reply carries the next one. Anything unexpected drops the nonce so the
 next exchange starts from a fresh challenge.
 
 post(path, payload, timeout) -> (status, body) is the kept-open transport.
+
+Clock: the Pi has no clock battery and often no NTP over NB-IoT, so after a
+reboot its clock can be hours or days behind. Every reply carries the
+backend's time; the difference is kept and added to each reading's
+timestamp. The Pi's system clock itself is never changed.
 """
 
 from __future__ import annotations
 
 import base64
+import logging
+import time
+from datetime import datetime, timedelta, timezone
 
 from .pi_link_crypto import MAX_LINK_ACKS, link_exchange_message
 from .pi_telemetry_client import measurement_digest, normalize_measurement
@@ -19,6 +27,41 @@ EXCHANGE_PATH = "/api/pi-link/exchange"
 
 # Time for the request and reply themselves, on top of the server's wait.
 NETWORK_ALLOWANCE_SECONDS = 30
+
+# The backend refuses readings more than 120 s off; warn well before that.
+CLOCK_WARNING_SECONDS = 60
+
+LOG = logging.getLogger(__name__)
+
+
+def parse_server_time(value):
+    """The backend's time from a reply, or None if absent or malformed."""
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def corrected_reading(reading, offset_seconds):
+    """A copy of the reading with its timestamp moved by the clock offset."""
+    if reading is None or not offset_seconds or not isinstance(reading, dict):
+        return reading
+    try:
+        stamp = datetime.fromisoformat(
+            str(reading["timestamp"]).replace("Z", "+00:00")
+        )
+    except (KeyError, ValueError):
+        return reading  # normalize_measurement reports it
+    if stamp.tzinfo is None:
+        return reading
+    stamp = stamp.astimezone(timezone.utc) + timedelta(seconds=offset_seconds)
+    return {**reading,
+            "timestamp": stamp.isoformat().replace("+00:00", "Z")}
 
 PHYSICAL_COMMANDS = frozenset({
     "physical_start", "physical_stop", "physical_custom",
@@ -91,11 +134,36 @@ def validate_commands(commands):
 
 class LinkClient:
 
-    def __init__(self, hardware_id, key, post):
+    def __init__(self, hardware_id, key, post, *, wall_clock=time.time):
         self.hardware_id = hardware_id
         self.key = key
         self.post = post
         self.challenge = None
+        self.wall_clock = wall_clock
+        # Backend time minus Pi time, in seconds (None until first reply).
+        self.clock_offset = None
+        self.clock_warned = False
+
+    def _learn_clock(self, body):
+        server = parse_server_time(
+            body.get("server_time") if isinstance(body, dict) else None
+        )
+        if server is None:
+            return
+        offset = server.timestamp() - self.wall_clock()
+        self.clock_offset = offset
+
+        if abs(offset) > CLOCK_WARNING_SECONDS:
+            if not self.clock_warned:
+                self.clock_warned = True
+                LOG.warning(
+                    "Pi clock is %.0f s %s the backend; readings are "
+                    "stamped with backend time instead",
+                    abs(offset), "behind" if offset > 0 else "ahead of",
+                )
+        elif self.clock_warned:
+            self.clock_warned = False
+            LOG.info("Pi clock now matches the backend")
 
     def reset(self):
         self.challenge = None
@@ -106,17 +174,22 @@ class LinkClient:
             NETWORK_ALLOWANCE_SECONDS,
         )
         _raise_for_status(status, body, CHALLENGE_PATH)
+        self._learn_clock(body)
         return body
 
     def exchange(self, *, reading=None, acks=(), wait_seconds=0,
                  physical=False):
         """Send one exchange; return the server's reply (already checked)."""
         acks = list(acks)[:MAX_LINK_ACKS]
+
+        # Fetched first, so a just-started Pi learns the clock before its
+        # first reading is stamped.
+        challenge = self.challenge or self._fresh_challenge()
+
+        reading = corrected_reading(reading, self.clock_offset)
         measurement = (
             normalize_measurement(reading) if reading is not None else None
         )
-
-        challenge = self.challenge or self._fresh_challenge()
         # A nonce is used once, whatever happens to this exchange.
         self.challenge = None
 
@@ -159,6 +232,8 @@ class LinkClient:
             or body.get("mode") != "link"
         ):
             raise PermissionError("Unexpected link reply")
+
+        self._learn_clock(body)
 
         nonce = body.get("next_challenge")
 

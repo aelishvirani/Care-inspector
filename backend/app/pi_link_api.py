@@ -27,6 +27,7 @@ from sqlalchemy import update
 from starlette.concurrency import run_in_threadpool
 
 from .database import SessionLocal
+from .pi_cloud_auth_api import server_time
 from .pi_cloud_challenges import PiCloudChallenge
 from .pi_command_delivery_api import (
     apply_physical_result,
@@ -249,4 +250,6 @@ async def link_exchange(request: LinkExchange, http_request: Request):
         "acks": acks,
         "commands": commands,
         "physical_delivery": physical,
+        # Taken last, after any wait, so the Pi can correct its clock.
+        "server_time": server_time(),
     }

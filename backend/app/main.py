@@ -22,7 +22,11 @@ from .audit_middleware import (
     AuditMiddleware,
 )
 
-from .alerts import evaluate_measurement, set_alert
+from .alerts import (
+    effective_offline_timeout,
+    evaluate_measurement,
+    set_alert,
+)
 from .database import Base, SessionLocal, engine
 from . import device_groups  # Register group models
 from . import printer_connections  # Register connection models
@@ -30,6 +34,7 @@ from . import pi_command_queue
 from . import printer_commands  # Register command models
 from . import collectors  # Register collector identities
 from . import printer_discovery_links  # Persist Pi-to-printer inventory
+from .printer_discovery_links import PrinterDiscoveryLink
 from . import pi_pairing  # Register short-lived pairing challenges
 from . import pi_enrollment  # Register pending-only Pi enrollment requests
 from . import pi_registered_devices  # Registered Pi keys
@@ -132,12 +137,21 @@ async def offline_monitor():
                 )
 
                 offline_after_seconds = (
-                    device_config
-                    .offline_timeout_seconds
-                    if device_config
-                    is not None
-                    else config
-                    .offline_timeout_seconds
+                    effective_offline_timeout(
+                        device_config
+                        .offline_timeout_seconds
+                        if device_config
+                        is not None
+                        else config
+                        .offline_timeout_seconds,
+                        via_pi_link=(
+                            db.get(
+                                PrinterDiscoveryLink,
+                                device.device_id,
+                            )
+                            is not None
+                        ),
+                    )
                 )
 
                 last_seen = make_aware(

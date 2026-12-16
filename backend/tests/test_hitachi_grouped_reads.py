@@ -100,11 +100,37 @@ class HitachiGroupedReadsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "stopped")
 
     async def test_unknown_operation_status_is_not_shown_as_stopped(self):
+        # 0x34 was seen with the printer's Online switch off; not decoded.
+        self.registers[0x0002] = 0x0034
+
+        result = await self.driver.read_measurement()
+
+        self.assertEqual(result["status"], "unknown_0x0034")
+
+    async def test_fault_code_is_reported_as_fault(self):
+        # 0x4B: observed with error 016 on the UX-D150W.
         self.registers[0x0002] = 0x004B
 
         result = await self.driver.read_measurement()
 
-        self.assertEqual(result["status"], "unknown_0x004B")
+        self.assertEqual(result["status"], "fault")
+
+    async def test_printer_signals(self):
+        self.registers[0x0000] = 0x0031
+        self.registers[0x0003] = 0x0030
+        result = await self.driver.read_measurement()
+        self.assertIs(result["remote_control"], True)
+        self.assertIs(result["warning_active"], False)
+
+        self.registers[0x0000] = 0x0030
+        self.registers[0x0003] = 0x0041
+        result = await self.driver.read_measurement()
+        self.assertIs(result["remote_control"], False)
+        self.assertIs(result["warning_active"], True)
+
+        self.registers[0x0000] = 0x0099
+        result = await self.driver.read_measurement()
+        self.assertIsNone(result["remote_control"])
 
     async def test_current_register_request_count(self):
         await self.driver.read_measurement()

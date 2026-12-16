@@ -18,6 +18,7 @@ from .database import SessionLocal
 from .pi_cloud_challenges import PiCloudChallenge
 from .pi_cloud_crypto import verify_cloud_signature
 from .pi_registered_devices import PiRegisteredDevice
+from .pi_telemetry_api import BACKEND_FEATURES
 from .pi_heartbeat import PiHeartbeat
 from .auth import get_current_user, require_technician
 from .models import User
@@ -72,6 +73,7 @@ def start_cloud_auth(request: ChallengeRequest):
         "expires_in_seconds": 60,
         # Lets a Pi without a working clock stamp its readings correctly.
         "server_time": server_time(),
+        "features": BACKEND_FEATURES,
     }
 
 

@@ -861,7 +861,7 @@ export default function ConfigurationPage() {
                         <span>
                           Collector interval
                           <small>
-                            Measurement collection frequency
+                            Local collector only (Raspberry Pi: link interval in pi-cloud.env)
                           </small>
                         </span>
 
@@ -893,7 +893,7 @@ export default function ConfigurationPage() {
                         <span>
                           Offline timeout
                           <small>
-                            Mark printer offline after no data
+                            Mark printer offline after no data (Raspberry Pi printers: at least 45 s)
                           </small>
                         </span>
 
@@ -1019,7 +1019,7 @@ export default function ConfigurationPage() {
                         <span>
                           Pressure low
                           <small>
-                            Warning below this value
+                            Warning below this value, checked while the jet runs
                           </small>
                         </span>
 
@@ -1051,7 +1051,7 @@ export default function ConfigurationPage() {
                         <span>
                           Pressure high
                           <small>
-                            Warning above this value
+                            Warning above this value, checked while the jet runs
                           </small>
                         </span>
 
@@ -1083,7 +1083,7 @@ export default function ConfigurationPage() {
                         <span>
                           Ink low
                           <small>
-                            Simulator percentage threshold
+                            For printers reporting %; level printers (Hitachi UX) alert when empty
                           </small>
                         </span>
 
@@ -1116,7 +1116,7 @@ export default function ConfigurationPage() {
                         <span>
                           Makeup low
                           <small>
-                            Simulator percentage threshold
+                            For printers reporting %; level printers (Hitachi UX) alert when empty
                           </small>
                         </span>
 

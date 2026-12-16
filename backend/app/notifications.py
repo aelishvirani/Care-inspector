@@ -187,6 +187,8 @@ def notify_new_alert(
         "printer_fault",
         "ink_low",
         "makeup_low",
+        "ink_empty",
+        "makeup_empty",
     }:
         return
 

@@ -20,7 +20,14 @@ from backend.app import (
     pi_link_api,
 )
 from backend.app.auth import get_current_user
-from backend.app.models import Device, Measurement, User
+from backend.app.models import (
+    Alert,
+    AuditLog,
+    Configuration,
+    Device,
+    Measurement,
+    User,
+)
 from backend.app.pi_cloud_challenges import PiCloudChallenge
 from backend.app.pi_command_crypto import physical_ack_message
 from backend.app.pi_command_queue import PiQueuedCommand
@@ -448,6 +455,80 @@ class PiClockTests(unittest.TestCase):
         server = parse_server_time(reply["server_time"])
         now = datetime.now(timezone.utc)
         self.assertLess(abs((now - server).total_seconds()), 5)
+
+
+
+class PrinterSignalTests(unittest.TestCase):
+    """warning_active / remote_control travel signed and reach the alerts."""
+
+    def setUp(self):
+        fixture = PiLinkTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        self.fixture = fixture
+        self.session = fixture.session
+        self.reading = fixture.reading
+        self.sent = []
+
+        # Creating an alert writes an audit entry.
+        AuditLog.__table__.create(self.session.kw["bind"], checkfirst=True)
+
+        with self.session() as db:
+            if db.get(Configuration, 1) is None:
+                db.add(Configuration(
+                    id=1, collector_interval_seconds=5,
+                    offline_timeout_seconds=60, temperature_low=18.0,
+                    temperature_high=27.5, pressure_low=0.246,
+                    pressure_high=0.260, ink_low=70, makeup_low=60,
+                    printer_mode="simulator", printer_host="127.0.0.1",
+                    printer_port=1502, device_id=1,
+                ))
+                db.commit()
+
+    def client(self, *, old_backend=False):
+        def post(path, payload, timeout):
+            self.sent.append(payload)
+            status, body = self.fixture.post(path, payload, timeout)
+            if old_backend and isinstance(body, dict):
+                body.pop("features", None)
+            return status, body
+        return LinkClient(self.fixture.hardware_id, self.fixture.key, post)
+
+    def active_alerts(self):
+        with self.session() as db:
+            return {a.alert_type for a in db.scalars(
+                select(Alert).where(Alert.active.is_(True))
+            )}
+
+    def test_remote_switch_off_reaches_alerts(self):
+        link = self.client()
+        reply = link.exchange(reading=self.reading(
+            status="stopped", remote_control=False, warning_active=True,
+        ))
+        self.assertEqual(reply["telemetry"], "stored")
+        self.assertIn("printer_signals", reply["features"])
+        self.assertEqual(self.sent[-1]["measurement"]["remote_control"], False)
+        self.assertTrue({"printer_remote_off", "printer_warning"}
+                        <= self.active_alerts())
+
+        link.exchange(reading=self.reading(
+            status="stopped", remote_control=True, warning_active=False,
+        ))
+        self.assertFalse({"printer_remote_off", "printer_warning"}
+                         & self.active_alerts())
+
+    def test_backend_without_feature_never_receives_signals(self):
+        link = self.client(old_backend=True)
+        reply = link.exchange(reading=self.reading(remote_control=False))
+        self.assertEqual(reply["telemetry"], "stored")
+        measurement = self.sent[-1]["measurement"]
+        self.assertNotIn("remote_control", measurement)
+        self.assertNotIn("warning_active", measurement)
+
+    def test_signal_must_be_a_real_boolean(self):
+        link = self.client()
+        with self.assertRaises(ValueError):
+            link.exchange(reading=self.reading(remote_control="no"))
 
 
 def aware(value):

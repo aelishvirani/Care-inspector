@@ -4,10 +4,32 @@ from sqlalchemy import select
 
 from .audit import log_audit
 from .notifications import notify_new_alert
+from .printer_states import (
+    FAULT,
+    JET_RUNNING,
+    RESERVOIR_EMPTY,
+    WARNING,
+    is_known_status,
+    normalized_status,
+)
 from .models import (
     Alert,
     DeviceConfiguration,
 )
+
+
+# A Pi-linked printer reports once per link exchange (about every 13 s
+# over NB-IoT, at most ~25 s). A shorter timeout would flag it OFFLINE
+# between two healthy readings, so this is the lowest that is applied.
+PI_LINK_MIN_OFFLINE_SECONDS = 45
+
+
+def effective_offline_timeout(configured, *, via_pi_link):
+    """Configured offline timeout, never below what the link can deliver."""
+    configured = int(configured)
+    if via_pi_link:
+        return max(configured, PI_LINK_MIN_OFFLINE_SECONDS)
+    return configured
 
 
 def utc_now():
@@ -148,9 +170,9 @@ def evaluate_measurement(
         data.get("makeup_level_percent")
     )
 
-    status = str(
-        data.get("status") or "unknown"
-    ).lower()
+    status = normalized_status(
+        data.get("status")
+    )
 
     # Temperature
     if temperature is not None:
@@ -184,104 +206,83 @@ def evaluate_measurement(
             ),
         )
 
-        # Pressure
-    if (
-        pressure is not None
-        and status != "stopped"
-    ):
-        set_alert(
-            db,
-            device_id=device_id,
-            alert_type="pressure_low",
-            severity="warning",
-            message=(
-                f"Pressure too low: "
-                f"{pressure:.3f} MPa"
-            ),
-            active=(
-                pressure
-                < effective_config.pressure_low
-            ),
-        )
+    # Pressure: the limits describe a running jet. While the printer is
+    # stopped, starting, faulted or in an unknown state the pressure is
+    # naturally off-range, so those states get their own alert instead.
+    jet_running = status in JET_RUNNING
 
-        set_alert(
-            db,
-            device_id=device_id,
-            alert_type="pressure_high",
-            severity="warning",
-            message=(
-                f"Pressure too high: "
-                f"{pressure:.3f} MPa"
-            ),
-            active=(
-                pressure
-                > effective_config.pressure_high
-            ),
-        )
+    set_alert(
+        db,
+        device_id=device_id,
+        alert_type="pressure_low",
+        severity="warning",
+        message=(
+            f"Pressure too low: "
+            f"{pressure:.3f} MPa"
+            if pressure is not None
+            else "Pressure monitoring inactive"
+        ),
+        active=(
+            jet_running
+            and pressure is not None
+            and pressure
+            < effective_config.pressure_low
+        ),
+    )
 
-    else:
-        set_alert(
-            db,
-            device_id=device_id,
-            alert_type="pressure_low",
-            severity="warning",
-            message=(
-                "Pressure monitoring inactive "
-                "while printer is stopped"
-            ),
-            active=False,
-        )
+    set_alert(
+        db,
+        device_id=device_id,
+        alert_type="pressure_high",
+        severity="warning",
+        message=(
+            f"Pressure too high: "
+            f"{pressure:.3f} MPa"
+            if pressure is not None
+            else "Pressure monitoring inactive"
+        ),
+        active=(
+            jet_running
+            and pressure is not None
+            and pressure
+            > effective_config.pressure_high
+        ),
+    )
 
-        set_alert(
-            db,
-            device_id=device_id,
-            alert_type="pressure_high",
-            severity="warning",
-            message=(
-                "Pressure monitoring inactive "
-                "while printer is stopped"
-            ),
-            active=False,
-        )
+    # Ink / makeup: percentages use the configured thresholds; printers
+    # that report levels instead (e.g. Hitachi UX) alert when empty.
+    _reservoir_alerts(
+        db,
+        device_id=device_id,
+        name="ink",
+        title="Ink",
+        percent=ink,
+        threshold=effective_config.ink_low,
+        label=data.get("ink_remaining_label"),
+    )
 
-    # Simulator currently provides percentage values.
-    # Real Hitachi UX printers currently provide native
-    # discrete ink/makeup levels instead, so None is valid.
-    if ink is not None:
-        set_alert(
-            db,
-            device_id=device_id,
-            alert_type="ink_low",
-            severity="warning",
-            message=f"Ink level low: {ink}%",
-            active=(
-                ink < effective_config.ink_low
-            ),
-        )
+    _reservoir_alerts(
+        db,
+        device_id=device_id,
+        name="makeup",
+        title="Makeup",
+        percent=makeup,
+        threshold=effective_config.makeup_low,
+        label=data.get("makeup_remaining_label"),
+    )
 
-    if makeup is not None:
-        set_alert(
-            db,
-            device_id=device_id,
-            alert_type="makeup_low",
-            severity="warning",
-            message=(
-                f"Makeup level low: "
-                f"{makeup}%"
-            ),
-            active=(
-                makeup < effective_config.makeup_low
-            ),
-        )
+    # Printer-reported state.
+    warning_flag = data.get("warning_active")
 
     set_alert(
         db,
         device_id=device_id,
         alert_type="printer_warning",
         severity="warning",
-        message="Printer reports WARNING status",
+        message="Printer reports a warning",
         active=(
-            status == "warning"
+            status == WARNING
+            or warning_flag is True
         ),
     )
 
@@ -292,6 +293,71 @@ def evaluate_measurement(
         severity="critical",
         message="Printer reports FAULT status",
         active=(
-            status == "fault"
+            status == FAULT
         ),
     )
+
+    # A state the driver could not translate is never treated as healthy.
+    set_alert(
+        db,
+        device_id=device_id,
+        alert_type="printer_state_unknown",
+        severity="warning",
+        message=(
+            "Printer reports an unrecognised state: "
+            f"{status.replace('_', ' ').upper()}"
+        ),
+        active=not is_known_status(status),
+    )
+
+    # The printer's own Online/remote switch (only if the driver knows it).
+    remote = data.get("remote_control")
+
+    set_alert(
+        db,
+        device_id=device_id,
+        alert_type="printer_remote_off",
+        severity="warning",
+        message=(
+            "Printer is switched offline on its panel: "
+            "remote commands are refused until it is set Online"
+        ),
+        active=remote is False,
+    )
+
+
+def _reservoir_alerts(
+    db,
+    *,
+    device_id,
+    name,
+    title,
+    percent,
+    threshold,
+    label,
+):
+    if percent is not None:
+        set_alert(
+            db,
+            device_id=device_id,
+            alert_type=f"{name}_low",
+            severity="warning",
+            message=f"{title} level low: {percent}%",
+            active=percent < threshold,
+        )
+
+    if percent is not None or isinstance(label, str):
+        empty = (
+            percent == 0
+            if percent is not None
+            else label.strip().lower() == RESERVOIR_EMPTY
+        )
+
+        set_alert(
+            db,
+            device_id=device_id,
+            alert_type=f"{name}_empty",
+            severity="critical",
+            message=f"{title} is empty",
+            active=empty,
+        )

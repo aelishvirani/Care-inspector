@@ -24,7 +24,12 @@ FIELDS = (
     "cumulative_operation_time_hours",
     "ink_remaining_raw", "ink_remaining_label",
     "makeup_remaining_raw", "makeup_remaining_label",
+    "warning_active", "remote_control",
 )
+
+# Optional printer signals (collector/printers/states.py). Sent only to a
+# backend that announces it accepts them (feature "printer_signals").
+SIGNAL_FIELDS = ("warning_active", "remote_control")
 
 
 def normalize_measurement(reading: dict) -> dict:
@@ -99,7 +104,20 @@ def normalize_measurement(reading: dict) -> dict:
             raise ValueError(f"Invalid {field}")
         result[field] = value
 
+    for field in SIGNAL_FIELDS:
+        if field not in reading:
+            continue
+        value = reading[field]
+        if value is not None and type(value) is not bool:
+            raise ValueError(f"Invalid {field}")
+        result[field] = value
+
     return result
+
+
+def without_signals(reading: dict) -> dict:
+    """The reading as an older backend accepts it."""
+    return {k: v for k, v in reading.items() if k not in SIGNAL_FIELDS}
 
 
 def measurement_digest(reading: dict) -> bytes:
@@ -118,7 +136,8 @@ def telemetry_message(challenge_id: str, hardware_id: str,
 
 def send_measurement(backend_url: str, hardware_id: str, key, reading: dict,
                      *, post=post_json) -> dict:
-    measurement = normalize_measurement(reading)
+    # Classic mode keeps the original reading format (any backend accepts it).
+    measurement = without_signals(normalize_measurement(reading))
     challenge = post(
         backend_url, "/api/pi-auth/challenge", {"hardware_id": hardware_id}
     )

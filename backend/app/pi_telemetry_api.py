@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy import select
 
 from .alerts import evaluate_measurement, set_alert
@@ -52,6 +52,10 @@ class PiMeasurement(BaseModel):
     makeup_remaining_raw: int | None = Field(default=None, ge=0, le=65535)
     makeup_remaining_label: str | None = Field(default=None, max_length=40)
 
+    # Printer-neutral signals (printer_states.py); optional, so readings
+    # from a Pi without them still verify.
+    warning_active: StrictBool | None = None
+    remote_control: StrictBool | None = None
 
 
 class SignedPiMeasurement(BaseModel):
@@ -78,6 +82,8 @@ def measurement_digest(measurement: PiMeasurement) -> bytes:
                     "ink_remaining_label",
                     "makeup_remaining_raw",
                     "makeup_remaining_label",
+                    "warning_active",
+                    "remote_control",
                 )
                 if field not in measurement.model_fields_set
             },
@@ -107,6 +113,12 @@ class MeasurementRejected(Exception):
         self.reason = reason
 
 
+SIGNAL_FIELDS = ("warning_active", "remote_control")
+
+# Announced to the Pi in challenge and link replies.
+BACKEND_FEATURES = ["printer_signals"]
+
+
 def store_pi_measurement(db, pi, measurement: PiMeasurement, now: datetime):
     """Store a reading whose signature was already verified (caller commits)."""
     timestamp = aware(measurement.timestamp)
@@ -132,7 +144,10 @@ def store_pi_measurement(db, pi, measurement: PiMeasurement, now: datetime):
     source = f"{link.manufacturer.strip().lower()}_{link.protocol.strip().lower()}"
     data = measurement.model_dump(mode="python")
     data.update(source=source, online=True, timestamp=timestamp)
-    db.add(Measurement(**data))
+    # Signals feed the alerts only; the measurement history has no columns.
+    db.add(Measurement(**{
+        k: v for k, v in data.items() if k not in SIGNAL_FIELDS
+    }))
     device.source = source
     device.online = True
     device.status = measurement.status

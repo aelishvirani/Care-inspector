@@ -45,6 +45,7 @@ from .pi_link_crypto import (
 from .pi_pairing_crypto import decode_b64
 from .pi_registered_devices import PiRegisteredDevice
 from .pi_telemetry_api import (
+    BACKEND_FEATURES,
     MeasurementRejected,
     PiMeasurement,
     measurement_digest,
@@ -252,4 +253,5 @@ async def link_exchange(request: LinkExchange, http_request: Request):
         "physical_delivery": physical,
         # Taken last, after any wait, so the Pi can correct its clock.
         "server_time": server_time(),
+        "features": BACKEND_FEATURES,
     }

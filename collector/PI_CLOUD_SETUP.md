@@ -100,3 +100,26 @@ CARE_INSPECTOR_ENABLE_PHYSICAL_COMMANDS=1, printer identity check, journal
 (never sent twice, never retried) and an audit entry. It works while the
 printer shows a fault (to clear errors). The dashboard reports "sent, the
 printer accepted it"; its effect is not read back.
+
+## Alerts and printer states (any printer model)
+
+Every driver translates its manufacturer's codes into one shared
+vocabulary (`collector/printers/states.py`, mirrored in
+`backend/app/printer_states.py`). Alerts only look at that vocabulary, so a
+new printer model needs a new driver and nothing else.
+
+| Alert | When |
+|---|---|
+| `printer_fault` | status `fault` (Hitachi UX: operation register 0x4B) |
+| `printer_warning` | status `warning`, or the printer reports a warning (Hitachi UX: register 0x0003 not 0x30) |
+| `printer_state_unknown` | a code the driver does not know, e.g. `unknown_0x0034`; never shown as healthy |
+| `printer_remote_off` | the printer's own Online switch is off; remote commands are refused |
+| `pressure_low` / `pressure_high` | only while the jet runs (`ready`, `printing`), using the configured limits |
+| `temperature_low` / `temperature_high` | configured limits |
+| `ink_low` / `makeup_low` | printers reporting % (configured threshold) |
+| `ink_empty` / `makeup_empty` | % reaches 0, or a level printer reports `empty` (Hitachi UX: 0x0E) |
+| `offline` | no reading within the offline timeout; for Raspberry Pi printers at least 45 s is applied, since the link reports about every 13 s |
+
+The Pi sends `warning_active` and `remote_control` only to a backend that
+announces the `printer_signals` feature, so the MacBook and the Pi can be
+updated in either order.

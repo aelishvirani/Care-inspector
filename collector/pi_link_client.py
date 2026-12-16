@@ -20,13 +20,20 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from .pi_link_crypto import MAX_LINK_ACKS, link_exchange_message
-from .pi_telemetry_client import measurement_digest, normalize_measurement
+from .pi_telemetry_client import (
+    measurement_digest,
+    normalize_measurement,
+    without_signals,
+)
 
 CHALLENGE_PATH = "/api/pi-auth/challenge"
 EXCHANGE_PATH = "/api/pi-link/exchange"
 
 # Time for the request and reply themselves, on top of the server's wait.
 NETWORK_ALLOWANCE_SECONDS = 30
+
+# Backend feature: accepts warning_active / remote_control in readings.
+PRINTER_SIGNALS = "printer_signals"
 
 # The backend refuses readings more than 120 s off; warn well before that.
 CLOCK_WARNING_SECONDS = 60
@@ -143,6 +150,15 @@ class LinkClient:
         # Backend time minus Pi time, in seconds (None until first reply).
         self.clock_offset = None
         self.clock_warned = False
+        # Features the backend announced (in every challenge/link reply).
+        self.backend_features = frozenset()
+
+    def _learn_features(self, body):
+        features = body.get("features") if isinstance(body, dict) else None
+        if isinstance(features, list):
+            self.backend_features = frozenset(
+                f for f in features if isinstance(f, str)
+            )
 
     def _learn_clock(self, body):
         server = parse_server_time(
@@ -175,6 +191,7 @@ class LinkClient:
         )
         _raise_for_status(status, body, CHALLENGE_PATH)
         self._learn_clock(body)
+        self._learn_features(body)
         return body
 
     def exchange(self, *, reading=None, acks=(), wait_seconds=0,
@@ -187,6 +204,8 @@ class LinkClient:
         challenge = self.challenge or self._fresh_challenge()
 
         reading = corrected_reading(reading, self.clock_offset)
+        if reading is not None and PRINTER_SIGNALS not in self.backend_features:
+            reading = without_signals(reading)
         measurement = (
             normalize_measurement(reading) if reading is not None else None
         )
@@ -234,6 +253,7 @@ class LinkClient:
             raise PermissionError("Unexpected link reply")
 
         self._learn_clock(body)
+        self._learn_features(body)
 
         nonce = body.get("next_challenge")
 

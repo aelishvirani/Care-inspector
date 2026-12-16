@@ -7,6 +7,7 @@ from inspect import signature
 
 from pymodbus.client import AsyncModbusTcpClient
 
+from . import states
 from .base import PrinterDriver
 
 
@@ -198,15 +199,34 @@ class HitachiModbusPrinter(PrinterDriver):
         # Observed on UX-D150W: 0x30 stopped, 0x31 jet running/ready.
         # 0x0008 (operation detail) stays in the raw status only: on the
         # UX it reported "starting" while the printer was stopped.
+        # 0x4B: fault, observed with error 016 (no charge) on the UX-D150W.
+        # Any other code stays unknown_0x.. and is never shown as healthy.
         mapping = {
-            0x0030: "stopped",
-            0x0031: "ready",
+            0x0030: states.STOPPED,
+            0x0031: states.READY,
+            0x004B: states.FAULT,
         }
 
         return mapping.get(
             value,
-            f"unknown_0x{value:04X}",
+            states.unknown_status(value),
         )
+
+    @staticmethod
+    def _warning_active(value: int) -> bool | None:
+        # Input register 0x0003: 0x30 = no warning (observed). Anything
+        # else is a warning the printer shows on its panel.
+        return value != 0x0030
+
+    @classmethod
+    def _remote_control(cls, value: int) -> bool | None:
+        # Input register 0x0000: printer's own Online/Offline switch.
+        state = cls._connection_status(value)
+        if state == "online":
+            return True
+        if state == "offline":
+            return False
+        return None
 
     @staticmethod
     def _operation_detail(value: int) -> str:
@@ -538,6 +558,16 @@ class HitachiModbusPrinter(PrinterDriver):
             "status":
                 self._operation_state(
                     data["operation_status_raw"]
+                ),
+
+            "warning_active":
+                self._warning_active(
+                    data["warning_status_raw"]
+                ),
+
+            "remote_control":
+                self._remote_control(
+                    data["connection_status_raw"]
                 ),
 
             "print_count":

@@ -84,6 +84,12 @@ export default function PiPrinterConnection({ deviceId }) {
           </p>
         </div>
       </div>
+      {settings?.version === 0 && (
+        <p className="config-default-note">
+          Not saved here yet: the Pi uses the printer address from its local
+          settings file until you save one.
+        </p>
+      )}
       {settings && (
         <form onSubmit={save} className="config-fields">
           <label>

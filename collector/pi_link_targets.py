@@ -4,7 +4,10 @@ CARE_INSPECTOR_PRINTER_CONFIG_SOURCE decides where they come from:
 
   cloud        set on the dashboard (Configuration page); delivered over the
                link itself, so this also works over NB-IoT, where the Pi has
-               no other internet access.
+               no other internet access. Until the dashboard has settings for
+               this Pi, the CARE_INSPECTOR_PRINTER_TARGETS file is used, so a
+               freshly installed Pi reads its printer straight away. The
+               default.
   local        CARE_INSPECTOR_PRINTER_TARGETS file; an edit is noticed by
                its modification time.
   direct-link  the printer cabled straight to the Pi (unchanged).
@@ -33,7 +36,7 @@ class TargetSource:
         self.backend_url = backend_url
         self.environ = environ
         self.mode = environ.get(
-            "CARE_INSPECTOR_PRINTER_CONFIG_SOURCE", "local",
+            "CARE_INSPECTOR_PRINTER_CONFIG_SOURCE", "cloud",
         ).strip()
         self._get_single_target = get_target or get_single_target
         self._stat = stat
@@ -43,6 +46,7 @@ class TargetSource:
         # cloud: version and printers last delivered over the link.
         self.version = 0 if self.cloud else None
         self._printers = ()
+        self._from_dashboard = False   # usable settings arrived at least once
 
         # local: file modification time when the settings were last read.
         self._file_mtime = None
@@ -57,12 +61,16 @@ class TargetSource:
         """The one printer to use (same signature as get_single_target)."""
         if self.cloud:
             with self._lock:
-                printers = self._printers
-            if len(printers) != 1:
+                printers, from_dashboard = self._printers, self._from_dashboard
+            if from_dashboard:
+                if len(printers) != 1:
+                    raise ValueError("Dashboard printer settings need exactly one printer")
+                return printers[0]
+            if not self._filename():
                 raise ValueError("No printer settings received from the dashboard")
-            return printers[0]
+            # Nothing saved on the dashboard yet: the local file until then.
 
-        if self.mode == "local" and self._file_mtime is None:
+        if self._uses_file() and self._file_mtime is None:
             self._file_mtime = self._mtime()  # baseline for take_change
         return self._get_single_target(self.backend_url, self.environ)
 
@@ -87,6 +95,7 @@ class TargetSource:
             self._printers = printers
             self.version = version
             self._changed = True
+            self._from_dashboard = True
 
         LOG.warning(
             "Printer settings version %d received: %s", version,
@@ -95,7 +104,7 @@ class TargetSource:
 
     def take_change(self):
         """True once after the settings changed (call between commands)."""
-        if self.mode == "local" and self._file_mtime is not None:
+        if self._uses_file() and self._file_mtime is not None:
             mtime = self._mtime()
             if mtime != self._file_mtime:
                 self._file_mtime = mtime
@@ -106,8 +115,19 @@ class TargetSource:
             changed, self._changed = self._changed, False
         return changed
 
+    def _filename(self):
+        return self.environ.get("CARE_INSPECTOR_PRINTER_TARGETS", "").strip()
+
+    def _uses_file(self):
+        if self.mode == "local":
+            return True
+        if not self.cloud:
+            return False
+        with self._lock:
+            return not self._from_dashboard
+
     def _mtime(self):
-        filename = self.environ.get("CARE_INSPECTOR_PRINTER_TARGETS", "").strip()
+        filename = self._filename()
         if not filename:
             return None
         try:

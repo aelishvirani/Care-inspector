@@ -138,6 +138,40 @@ class TargetSourceTests(unittest.TestCase):
         self.assertTrue(source.take_change())
         self.assertFalse(source.take_change())
 
+    def test_cloud_uses_the_local_file_until_the_dashboard_has_settings(self):
+        mtimes = [1]
+        source = TargetSource(
+            "https://x.invalid",
+            {"CARE_INSPECTOR_PRINTER_CONFIG_SOURCE": "cloud",
+             "CARE_INSPECTOR_PRINTER_TARGETS": "/etc/targets.json"},
+            get_target=lambda *_: "file target",
+            stat=lambda _: SimpleNamespace(st_mtime_ns=mtimes[0]),
+        )
+        self.assertEqual(source.version, 0)
+        self.assertEqual(source.get_target(), "file target")
+        self.assertFalse(source.take_change())
+        mtimes[0] = 2                      # file edits still apply meanwhile
+        self.assertTrue(source.take_change())
+
+        # Unusable first delivery: keep the file, do not ask again.
+        source.apply({"version": 1, "printers": [dict(PRINTER, port="x")]})
+        self.assertEqual(source.get_target(), "file target")
+        self.assertEqual(source.version, 1)
+        self.assertFalse(source.take_change())
+
+        source.apply({"version": 2, "printers": [PRINTER]})
+        self.assertTrue(source.take_change())
+        self.assertEqual(source.get_target().host, "192.168.1.50")
+
+        mtimes[0] = 3                      # the file no longer matters
+        self.assertFalse(source.take_change())
+        self.assertEqual(source.get_target().host, "192.168.1.50")
+
+    def test_cloud_is_the_default(self):
+        source = TargetSource("https://x.invalid", {})
+        self.assertTrue(source.cloud)
+        self.assertEqual(source.version, 0)
+
     def test_cloud_mode_ignores_nothing_delivered(self):
         source = TargetSource("https://x.invalid", {
             "CARE_INSPECTOR_PRINTER_CONFIG_SOURCE": "cloud",

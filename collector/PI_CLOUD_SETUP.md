@@ -76,17 +76,20 @@ one connection open and sends everything over it:
 
 ### Printer IP/port from the dashboard (no restart)
 
-1. Dashboard: Configuration, select the printer, panel "Printer connection
-   (Raspberry Pi)": enter the printer's current IP and port, save.
-2. Pi: set `CARE_INSPECTOR_PRINTER_CONFIG_SOURCE=cloud` in
-   `/etc/care-inspector/pi-cloud.env`, then
-   `sudo systemctl restart care-inspector-pi-link` (once).
+`CARE_INSPECTOR_PRINTER_CONFIG_SOURCE=cloud` is the default. Until the
+printer is saved on the dashboard, the Pi reads the
+`CARE_INSPECTOR_PRINTER_TARGETS` file, so a new Pi shows its printer right
+after installation.
 
-From then on a saved change reaches the Pi with its next exchange; the Pi
-switches between commands, never during one (log: "Printer settings version
-N received"). The settings travel inside the signed link, so this works
-over NB-IoT. With `local`, edits to the targets file are picked up the same
-way, also without a restart.
+To change the IP/port later: Dashboard, Configuration, select the printer,
+panel "Printer connection (Raspberry Pi)", enter IP and port, save. The
+change reaches the Pi with its next exchange; the Pi switches between
+commands, never during one (log: "Printer settings version N received").
+From then on the dashboard settings are used and the file is ignored. The
+settings travel inside the signed link, so this works over NB-IoT.
+
+With `local`, only the file is used; edits to it are picked up without a
+restart.
 
 Logs: `journalctl -u care-inspector-pi-link -f`.
 Back to the three separate services:

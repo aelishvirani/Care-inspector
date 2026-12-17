@@ -21,6 +21,7 @@ Run:  python3 -m collector.pi_run link
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import signal
@@ -36,8 +37,10 @@ from .pi_operation_journal import (
     pending_physical_acknowledgements,
     recover_interrupted_physical_operations,
 )
+from .pi_link_targets import TargetSource
 from .pi_physical_service import (
     PhysicalJournalError,
+    execute_physical_command,
     load_physical_settings,
     process_physical_command,
 )
@@ -100,6 +103,16 @@ def load_link_settings(environ=None):
         backend_url, interval, physical,
         load_physical_settings(env) if physical else None,
     )
+
+
+def process_with_targets(targets):
+    """Command processing that reads printer settings from the link."""
+    if targets is None:
+        return process_physical_command
+    execute = functools.partial(
+        execute_physical_command, get_target=targets.get_target,
+    )
+    return functools.partial(process_physical_command, execute=execute)
 
 
 class PhysicalWorker:
@@ -170,6 +183,11 @@ class PrinterReader:
         self.printer_id = None
         self.failures = 0
 
+    def reset(self):
+        """Use the printer settings afresh (they changed)."""
+        self.target = None
+        self.printer_id = None
+
     def _identify(self):
         from .printer_access import printer_access_sync
 
@@ -219,14 +237,18 @@ class PrinterReader:
 class PiLink:
 
     def __init__(self, settings, environ, *, client, session, reader,
-                 worker=None, clock=time.monotonic):
+                 worker=None, clock=time.monotonic, targets=None):
         self.settings = settings
         self.environ = environ
         self.client = client
         self.session = session
         self.reader = reader
+        self.targets = targets
         self.worker = worker or (
-            PhysicalWorker(settings.physical_settings, environ)
+            PhysicalWorker(
+                settings.physical_settings, environ,
+                process=process_with_targets(targets),
+            )
             if settings.physical else None
         )
         self.clock = clock
@@ -257,7 +279,14 @@ class PiLink:
             acks=acks,
             wait_seconds=0 if executing else self.settings.interval,
             physical=self.settings.physical,
+            target_version=(
+                self.targets.version
+                if self.targets is not None and self.targets.cloud else None
+            ),
         )
+
+        if self.targets is not None:
+            self.targets.apply(reply.get("targets"))
 
         confirmed, refused = confirmed_acknowledgements(acks, reply["acks"])
         for command_id in confirmed:
@@ -276,6 +305,14 @@ class PiLink:
         if reading is not None and reply.get("telemetry") != "stored":
             LOG.warning("Reading not stored by the server: %s",
                         reply.get("telemetry"))
+
+        # New printer settings take effect between commands, never during.
+        if (
+            self.targets is not None
+            and not self.executing
+            and self.targets.take_change()
+        ):
+            self.reader.reset()
 
         for command in reply["commands"]:
             if self.worker is None:
@@ -357,8 +394,14 @@ def build_link(environ=None):
         "pi-" + serial, load_or_create_private_key(DEFAULT_KEY_PATH),
         session.post_json,
     )
-    reader = PrinterReader(settings.backend_url, env)
-    return PiLink(settings, env, client=client, session=session, reader=reader)
+    targets = TargetSource(settings.backend_url, env)
+    reader = PrinterReader(
+        settings.backend_url, env, get_target=targets.get_target,
+    )
+    return PiLink(
+        settings, env, client=client, session=session, reader=reader,
+        targets=targets,
+    )
 
 
 def main():

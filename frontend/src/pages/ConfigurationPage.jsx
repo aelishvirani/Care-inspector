@@ -16,6 +16,7 @@ import {
 import '../styles/printer-configuration.css'
 
 import PrinterCommandManager from '../components/printers/PrinterCommandManager'
+import PiPrinterConnection from '../components/printers/PiPrinterConnection'
 
 
 function printerLabel(printer) {
@@ -768,6 +769,11 @@ export default function ConfigurationPage() {
 
       </section>
 
+
+      <PiPrinterConnection
+        key={selectedDeviceId}
+        deviceId={selectedDeviceId}
+      />
 
       <PrinterCommandManager deviceId={selectedDeviceId} />
 

@@ -35,6 +35,9 @@ NETWORK_ALLOWANCE_SECONDS = 30
 # Backend feature: accepts warning_active / remote_control in readings.
 PRINTER_SIGNALS = "printer_signals"
 
+# Backend feature: delivers printer settings (IP/port) over the link.
+PRINTER_TARGETS = "printer_targets"
+
 # The backend refuses readings more than 120 s off; warn well before that.
 CLOCK_WARNING_SECONDS = 60
 
@@ -139,6 +142,19 @@ def validate_commands(commands):
     return commands
 
 
+def validate_targets(targets):
+    """Shape check of delivered printer settings (content: TargetSource)."""
+    if targets is None:
+        return
+    if (
+        not isinstance(targets, dict)
+        or type(targets.get("version")) is not int
+        or targets["version"] < 0
+        or not isinstance(targets.get("printers"), list)
+    ):
+        raise PermissionError("Unexpected printer settings from server")
+
+
 class LinkClient:
 
     def __init__(self, hardware_id, key, post, *, wall_clock=time.time):
@@ -195,7 +211,7 @@ class LinkClient:
         return body
 
     def exchange(self, *, reading=None, acks=(), wait_seconds=0,
-                 physical=False):
+                 physical=False, target_version=None):
         """Send one exchange; return the server's reply (already checked)."""
         acks = list(acks)[:MAX_LINK_ACKS]
 
@@ -239,6 +255,13 @@ class LinkClient:
         if measurement is not None:
             payload["measurement"] = measurement
 
+        # Only a backend that delivers printer settings knows this field.
+        if (
+            target_version is not None
+            and PRINTER_TARGETS in self.backend_features
+        ):
+            payload["target_version"] = target_version
+
         status, body = self.post(
             EXCHANGE_PATH, payload,
             wait_seconds + NETWORK_ALLOWANCE_SECONDS,
@@ -265,6 +288,7 @@ class LinkClient:
             self.challenge = nonce
 
         validate_commands(body.get("commands"))
+        validate_targets(body.get("targets"))
 
         if not physical and body["commands"]:
             raise PermissionError("Command delivered without request")

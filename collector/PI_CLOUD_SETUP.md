@@ -74,6 +74,20 @@ one connection open and sends everything over it:
   never re-sent.
 - Mobile data: roughly 15-20 MB a day at 8 s, about half at 20 s.
 
+### Printer IP/port from the dashboard (no restart)
+
+1. Dashboard: Configuration, select the printer, panel "Printer connection
+   (Raspberry Pi)": enter the printer's current IP and port, save.
+2. Pi: set `CARE_INSPECTOR_PRINTER_CONFIG_SOURCE=cloud` in
+   `/etc/care-inspector/pi-cloud.env`, then
+   `sudo systemctl restart care-inspector-pi-link` (once).
+
+From then on a saved change reaches the Pi with its next exchange; the Pi
+switches between commands, never during one (log: "Printer settings version
+N received"). The settings travel inside the signed link, so this works
+over NB-IoT. With `local`, edits to the targets file are picked up the same
+way, also without a restart.
+
 Logs: `journalctl -u care-inspector-pi-link -f`.
 Back to the three separate services:
 `sudo sh collector/systemd/install-pi-services.sh` (no argument).

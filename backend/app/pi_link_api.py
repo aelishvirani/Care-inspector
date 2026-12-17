@@ -14,6 +14,7 @@ a time, and an unresolved (uncertain) command blocks further delivery.
 
 import asyncio
 import base64
+import json
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
@@ -44,6 +45,7 @@ from .pi_link_crypto import (
 )
 from .pi_pairing_crypto import decode_b64
 from .pi_registered_devices import PiRegisteredDevice
+from .pi_target_config import PiTargetConfiguration
 from .pi_telemetry_api import (
     BACKEND_FEATURES,
     MeasurementRejected,
@@ -76,6 +78,11 @@ class LinkExchange(BaseModel):
     acks: list[LinkAck] = Field(default_factory=list, max_length=MAX_LINK_ACKS)
     wait_seconds: int = Field(default=0, ge=0, le=MAX_LINK_WAIT_SECONDS)
     physical: bool = False
+    # Printer settings version the Pi runs with (only a Pi that takes its
+    # printer settings from the dashboard sends it). Not signed: it only
+    # selects whether the reply repeats the settings, which go solely to
+    # this authenticated Pi over TLS, as /api/pi-config/fetch does.
+    target_version: int | None = Field(default=None, ge=0)
 
 
 def aware(value):
@@ -204,7 +211,24 @@ def authenticate_and_apply(request: LinkExchange):
                     "error": exc.detail,
                 })
 
-        return pi.hardware_id, next_challenge, telemetry, acks
+        targets = None
+        if request.target_version is not None:
+            targets = changed_targets(db, pi.hardware_id,
+                                      request.target_version)
+
+        return pi.hardware_id, next_challenge, telemetry, acks, targets
+
+
+def changed_targets(db, hardware_id, known_version):
+    """Printer settings for the Pi, only if it runs an older version."""
+    row = db.get(PiTargetConfiguration, hardware_id)
+    version = row.version if row else 0
+    if version == known_version:
+        return None
+    return {
+        "version": version,
+        "printers": json.loads(row.targets_json) if row else [],
+    }
 
 
 def claim_for(hardware_id):
@@ -221,7 +245,7 @@ def claim_for(hardware_id):
 
 @router.post("/exchange")
 async def link_exchange(request: LinkExchange, http_request: Request):
-    hardware_id, next_challenge, telemetry, acks = await run_in_threadpool(
+    hardware_id, next_challenge, telemetry, acks, targets = await run_in_threadpool(
         authenticate_and_apply, request,
     )
 
@@ -254,4 +278,5 @@ async def link_exchange(request: LinkExchange, http_request: Request):
         # Taken last, after any wait, so the Pi can correct its clock.
         "server_time": server_time(),
         "features": BACKEND_FEATURES,
+        **({"targets": targets} if targets is not None else {}),
     }

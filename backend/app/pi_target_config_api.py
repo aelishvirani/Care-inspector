@@ -1,7 +1,8 @@
-"""Technician-controlled staging of Pi printer target configuration.
+"""Technician-controlled printer settings (IP/port) for each Pi.
 
-This is server-side staging only. The Pi cannot yet fetch/apply it.
-No network scans, device writes, or changes to working collector settings.
+A Pi with CARE_INSPECTOR_PRINTER_CONFIG_SOURCE=cloud receives a new version
+over its link and switches to it between commands, without a restart.
+No network scans or printer writes happen here.
 """
 import ipaddress
 import json
@@ -16,7 +17,9 @@ from .auth import get_current_user, require_technician
 from .database import SessionLocal
 from .models import User
 from .pi_registered_devices import PiRegisteredDevice
+from .pi_signed_discovery import collector_id_for_pi
 from .pi_target_config import PiTargetConfiguration
+from .printer_discovery_links import PrinterDiscoveryLink
 
 router = APIRouter(
     prefix="/api/secure/management/pi-targets", tags=["pi-target-config"]
@@ -67,6 +70,31 @@ def normalized_targets(printers: list[PrinterTargetInput]) -> list[dict]:
     return result
 
 
+@router.get("/by-printer/{device_id}")
+def get_printer_pi_targets(
+    device_id: str, user: User = Depends(get_current_user),
+):
+    """The Pi a printer reports through, and that Pi's printer settings."""
+    require_technician(user)
+    from sqlalchemy import select
+    with SessionLocal() as db:
+        link = db.get(PrinterDiscoveryLink, device_id)
+        if link is None:
+            raise HTTPException(404, "Printer is not connected through a Pi")
+        pi = next((
+            candidate for candidate in db.scalars(select(PiRegisteredDevice))
+            if collector_id_for_pi(candidate.hardware_id) == link.collector_id
+        ), None)
+        if pi is None:
+            raise HTTPException(404, "Printer is not connected through a Pi")
+        row = db.get(PiTargetConfiguration, pi.hardware_id)
+        return {
+            "hardware_id": pi.hardware_id,
+            "version": row.version if row else 0,
+            "printers": json.loads(row.targets_json) if row else [],
+        }
+
+
 @router.get("/{hardware_id}")
 def get_pi_targets(hardware_id: str, user: User = Depends(get_current_user)):
     require_technician(user)
@@ -112,7 +140,11 @@ def save_pi_targets(
         log_audit(
             db, user=user, category="MANAGEMENT", action="PI_TARGETS_STAGED",
             object_type="raspberry_pi", object_id=hardware_id,
-            details=f"Staged target version {row.version}; not applied to Pi",
+            details=(
+                f"Printer settings version {row.version}: "
+                + ", ".join(f"{t['host']}:{t['port']}" for t in targets)
+                + "; delivered to the Pi over its link"
+            ),
         )
         try:
             db.commit()

@@ -116,7 +116,7 @@ class MeasurementRejected(Exception):
 SIGNAL_FIELDS = ("warning_active", "remote_control")
 
 # Announced to the Pi in challenge and link replies.
-BACKEND_FEATURES = ["printer_signals"]
+BACKEND_FEATURES = ["printer_signals", "printer_targets"]
 
 
 def store_pi_measurement(db, pi, measurement: PiMeasurement, now: datetime):
